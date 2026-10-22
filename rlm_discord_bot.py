@@ -126,8 +126,16 @@ class RLMHelperBot(commands.Bot):
             if guild:
                 guild_name = getattr(guild, "name", "Discord Server")
                 text_channels = getattr(guild, "text_channels", []) or []
+                bot_member = getattr(guild, "me", None)
                 for ch in text_channels:
                     if isinstance(ch, discord.TextChannel):
+                        if bot_member:
+                            try:
+                                perms = ch.permissions_for(bot_member)
+                                if not (perms.view_channel and perms.send_messages):
+                                    continue
+                            except Exception:
+                                pass
                         channels.append({
                             "id": str(ch.id),
                             "name": f"#{ch.name}"
@@ -297,7 +305,7 @@ class RLMHelperBot(commands.Bot):
                             embed.description = "No active main characters found in roster."
 
                         embed.set_footer(text=f"Last Synced: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
-                        post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, team_display)
+                        post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, f"EPGP Standings — {team_display}")
                         if post_err:
                             results["epgp"] = f"Failed to post to #{target_ch.name}: {post_err}"
                         else:
@@ -339,7 +347,7 @@ class RLMHelperBot(commands.Bot):
                             embed.description = "No Mythic+ runs found for this roster."
 
                         embed.set_footer(text=f"Last Synced: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
-                        post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, team_display)
+                        post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, f"Mythic+ Leaderboard — {team_display}")
                         if post_err:
                             results["mplus"] = f"Failed to post to #{target_ch.name}: {post_err}"
                         else:

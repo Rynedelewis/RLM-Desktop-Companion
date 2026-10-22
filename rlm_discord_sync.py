@@ -5,6 +5,7 @@ import json
 import time
 import platform
 import pathlib
+from datetime import datetime
 import requests
 
 # Default config fallback path
@@ -110,8 +111,8 @@ def parse_lua_saved_variables(file_path):
         if not roster_text:
             continue
         
-        # Player entries are formatted as: ["PlayerName-Realm"] = { ... }
-        player_pattern = re.compile(r'\["([^"]+-[^"]+)"\]\s*=')
+        # Player entries are formatted as: ["PlayerName-Realm"] = { ... } or ["FirstName LastName"] = { ... }
+        player_pattern = re.compile(r'\["([^"]+-[^"]+|[^"\s]+\s+[^"]+)"\]\s*=')
         
         roster = {}
         for pl_m in player_pattern.finditer(roster_text):
@@ -182,16 +183,30 @@ def extract_raid_end_timestamps(file_path):
                 continue
 
             max_ts = 0
-            # Match any EP history entry logged for ending a raid (Raid Complete, Raid End, End Raid, etc.)
-            for match in re.finditer(r'\["reason"\]\s*=\s*"(Raid Complete|Raid End|End Raid|Raid Ended|Raid Complete \([^"]+\))".*?\["timestamp"\]\s*=\s*(\d+)', profile_text, re.DOTALL):
-                ts = int(match.group(2))
-                if ts > max_ts:
-                    max_ts = ts
-            
-            for match in re.finditer(r'\["raidend"\]\s*=\s*true.*?\["timestamp"\]\s*=\s*(\d+)', profile_text, re.DOTALL):
-                ts = int(match.group(1))
-                if ts > max_ts:
-                    max_ts = ts
+            hist_idx = profile_text.find('["history"]')
+            if hist_idx != -1:
+                hist_block, _ = extract_block(profile_text, hist_idx)
+                if hist_block:
+                    pos = 1
+                    while pos < len(hist_block):
+                        entry_block, next_pos = extract_block(hist_block, pos)
+                        if not entry_block or next_pos <= pos:
+                            break
+                        pos = next_pos
+                        r_m = re.search(r'\["reason"\]\s*=\s*"([^"]+)"', entry_block)
+                        is_raid_end = False
+                        if r_m:
+                            reason_val = r_m.group(1).strip()
+                            if re.match(r'^(Raid Complete|Raid End|End Raid|Raid Ended)(\s*\(.*\))?$', reason_val, re.IGNORECASE):
+                                is_raid_end = True
+                        if not is_raid_end and re.search(r'\["raidend"\]\s*=\s*true', entry_block):
+                            is_raid_end = True
+                        if is_raid_end:
+                            t_m = re.search(r'\["(?:t|timestamp)"\]\s*=\s*(\d+)', entry_block)
+                            if t_m:
+                                ts = int(t_m.group(1))
+                                if ts > max_ts:
+                                    max_ts = ts
 
             if max_ts > 0:
                 timestamps[profile_key] = max_ts
@@ -394,22 +409,6 @@ def main():
         team_profiles = {profile_key: roster}
         epgp_ch_clean = (p_cfg.get("epgp_channel") or cfg.get("epgp_channel") or "").strip().lstrip("#")
         mplus_ch_clean = (p_cfg.get("mplus_channel") or cfg.get("mplus_channel") or "").strip().lstrip("#")
-
-        if not epgp_ch_clean or not mplus_ch_clean:
-            try:
-                base_api_url = sync_url.rsplit('/', 1)[0]
-                ch_resp = requests.get(f"{base_api_url}/channels", headers={"Authorization": team_key}, timeout=5)
-                if ch_resp.status_code == 200:
-                    ch_data = ch_resp.json()
-                    c_list = [c.get("name") for c in ch_data.get("channels", []) if c.get("name")]
-                    if not epgp_ch_clean and c_list:
-                        m_ep = next((c for c in c_list if "epgp" in c.lower() or "standings" in c.lower()), "")
-                        if m_ep: epgp_ch_clean = m_ep.lstrip("#")
-                    if not mplus_ch_clean and c_list:
-                        m_mp = next((c for c in c_list if "mplus" in c.lower() or "leaderboard" in c.lower() or "keys" in c.lower()), "")
-                        if m_mp: mplus_ch_clean = m_mp.lstrip("#")
-            except Exception:
-                pass
 
         epgp_sched = p_cfg.get("epgp_schedule", "Post-Raid (On WoW Exit)")
         mplus_sched = p_cfg.get("mplus_schedule", "Tuesday Post-Reset (Default)")

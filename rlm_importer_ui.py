@@ -44,7 +44,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.9.15"
+VERSION = "1.9.16"
 SINGLE_INSTANCE_PORT = 59388
 
 def parse_version_tuple(v_str):
@@ -1937,37 +1937,26 @@ start "" "{installed_exe_str}"
         saved_epgp = p_data.get("epgp_channel", "").strip()
         saved_mplus = p_data.get("mplus_channel", "").strip()
 
-        def resolve_best_match(saved_val, fallback_keywords):
-            if saved_val:
-                clean_s = saved_val.lower().lstrip("#").strip()
-                for ch in channels_list:
-                    clean_ch = ch.lower().lstrip("#").strip()
-                    if clean_s == clean_ch:
-                        return ch
-                return f"#{saved_val.lstrip('#')}"
-            
-            if channels_list:
-                for kw in fallback_keywords:
-                    for ch in channels_list:
-                        if kw in ch.lower():
-                            return ch
-                return channels_list[0]
+        def match_saved_channel(saved_val):
+            if not saved_val:
+                return ""
+            clean_s = saved_val.lower().lstrip("#").strip()
+            for ch in channels_list:
+                clean_ch = ch.lower().lstrip("#").strip()
+                if clean_s == clean_ch:
+                    return ch
             return ""
 
         if success and channels_list:
             if hasattr(self, "cb_team_epgp_ch"):
                 self.cb_team_epgp_ch.configure(values=channels_list)
-                target_e = resolve_best_match(saved_epgp or self.cb_team_epgp_ch.get(), ["epgp", "standings"])
-                if target_e:
-                    self.cb_team_epgp_ch.set(target_e)
+                cur_e = saved_epgp or self.cb_team_epgp_ch.get()
+                self.cb_team_epgp_ch.set(match_saved_channel(cur_e))
                 
             if hasattr(self, "cb_team_mplus_ch"):
                 self.cb_team_mplus_ch.configure(values=channels_list)
-                target_m = resolve_best_match(saved_mplus or self.cb_team_mplus_ch.get(), ["mplus", "leaderboard", "keys"])
-                if target_m:
-                    self.cb_team_mplus_ch.set(target_m)
-            self._save_current_team_view()
-            self.save_settings()
+                cur_m = saved_mplus or self.cb_team_mplus_ch.get()
+                self.cb_team_mplus_ch.set(match_saved_channel(cur_m))
         else:
             if hasattr(self, "cb_team_epgp_ch"):
                 self.cb_team_epgp_ch.configure(values=[])
@@ -1986,15 +1975,13 @@ start "" "{installed_exe_str}"
                 self.cb_epgp_channel.configure(values=channels_list)
                 current = self.cb_epgp_channel.get()
                 if not current or current not in channels_list:
-                    match = next((c for c in channels_list if "epgp" in c.lower() or "standings" in c.lower()), channels_list[0])
-                    self.cb_epgp_channel.set(match)
+                    self.cb_epgp_channel.set("")
                     
             if hasattr(self, "cb_mplus_channel"):
                 self.cb_mplus_channel.configure(values=channels_list)
                 current = self.cb_mplus_channel.get()
                 if not current or current not in channels_list:
-                    match = next((c for c in channels_list if "mplus" in c.lower() or "leaderboard" in c.lower() or "keys" in c.lower()), channels_list[0])
-                    self.cb_mplus_channel.set(match)
+                    self.cb_mplus_channel.set("")
 
     def browse_wow_directory(self):
         dir_selected = filedialog.askdirectory(title=self.L("dialog_select_wtf"), initialdir=r"C:\Program Files (x86)\World of Warcraft")
