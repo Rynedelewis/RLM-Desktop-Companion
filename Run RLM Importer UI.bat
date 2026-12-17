@@ -9,7 +9,12 @@ echo.
 echo Starting RLM Importer control panel...
 echo.
 
-python "%~dp0rlm_importer_ui.py"
+where py >nul 2>nul
+if %errorlevel% equ 0 (
+    py "%~dp0rlm_importer_ui.py"
+) else (
+    python "%~dp0rlm_importer_ui.py"
+)
 
 if errorlevel 1 (
     echo.

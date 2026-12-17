@@ -44,7 +44,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.9.16"
+VERSION = "1.9.17"
 SINGLE_INSTANCE_PORT = 59388
 
 def parse_version_tuple(v_str):
@@ -133,6 +133,7 @@ LOCALES = {
         "lbl_discord_key": "Discord Sync Key:",
         "lbl_discord_url": "Discord Sync URL:",
         "chk_sync_on_import": "Run Discord Sync after M+ import",
+        "chk_discord_include_alts": "Include Alt Characters in Discord Posts",
         "btn_sync_now": "💬 Run Discord Sync Now",
         "lbl_week_mode": "Import Week Mode:",
         "btn_run": "Run Import Now",
@@ -199,6 +200,7 @@ LOCALES = {
         "lbl_discord_key": "Discord 同步密钥:",
         "lbl_discord_url": "Discord 同步 URL:",
         "chk_sync_on_import": "导入 M+ 数据后运行 Discord 同步",
+        "chk_discord_include_alts": "在 Discord 发布中包含小号角色",
         "btn_sync_now": "💬 立即运行 Discord 同步",
         "lbl_week_mode": "导入周模式:",
         "btn_run": "立即运行导入",
@@ -265,6 +267,7 @@ LOCALES = {
         "lbl_discord_key": "Discord 同步金鑰:",
         "lbl_discord_url": "Discord 同步 URL:",
         "chk_sync_on_import": "導入 M+ 數據後運行 Discord 同步",
+        "chk_discord_include_alts": "在 Discord 發佈中包含分身角色",
         "btn_sync_now": "💬 立即運行 Discord 同步",
         "lbl_week_mode": "導入周模式:",
         "btn_run": "立即運行導入",
@@ -331,6 +334,7 @@ LOCALES = {
         "lbl_discord_key": "Clave de Sincronización de Discord:",
         "lbl_discord_url": "URL de Sincronización de Discord:",
         "chk_sync_on_import": "Sincronizar Discord tras importar M+",
+        "chk_discord_include_alts": "Incluir Alters en Publicaciones de Discord",
         "btn_sync_now": "💬 Sincronizar Discord Ahora",
         "lbl_week_mode": "Modo de Semana a Importar:",
         "btn_run": "Ejecutar Importación Ahora",
@@ -1072,9 +1076,19 @@ start "" "{installed_exe_str}"
         self.ent_wow_path = tk.Entry(dir_frame, bg=BG_ENTRY, fg=FG_TEXT, insertbackground=FG_GOLD_BRIGHT, relief="flat", highlightbackground=BORDER_GOLD, highlightthickness=1)
         self.ent_wow_path.grid(row=0, column=0, sticky="ew")
         self.ent_wow_path.insert(0, self.settings.get("wow_path", ""))
+        self.ent_wow_path.bind("<FocusOut>", lambda e: self.refresh_profile_dropdown())
 
         self.btn_browse = ttk.Button(dir_frame, text=self.L("btn_browse"), command=self.browse_wow_directory, width=10)
         self.btn_browse.grid(row=0, column=1, padx=(6, 0))
+
+        self.lbl_autoscan_hint = ttk.Label(
+            grid,
+            text="✨ Auto-Scan Enabled: Automatically discovers both Retail (_retail_) and WoW: Forever (_forever_) rosters.",
+            font=("Segoe UI", 8, "italic"),
+            foreground=FG_GOLD_BRIGHT,
+            style="Panel.TLabel"
+        )
+        self.lbl_autoscan_hint.grid(row=3, column=1, sticky="w", padx=(10, 0), pady=(0, 4))
 
         grid.columnconfigure(1, weight=1)
 
@@ -1203,7 +1217,7 @@ start "" "{installed_exe_str}"
         cb_prof.grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=6)
         
         init_raw_prof = p_data.get("rlm_profile_key") or p_data.get("mapped_profile", "")
-        init_disp = next((disp for disp, raw in getattr(self, "profile_display_map", {}).items() if raw == init_raw_prof), init_raw_prof)
+        init_disp = self.resolve_display_profile_name(init_raw_prof) if init_raw_prof else ""
         if init_disp and init_disp in profile_choices:
             cb_prof.set(init_disp)
         elif profile_choices:
@@ -1232,6 +1246,17 @@ start "" "{installed_exe_str}"
         chk_m = ttk.Checkbutton(chk_f, text="Mythic+", variable=var_m)
         chk_m.pack(side="left")
 
+        def _sync_modal_mplus_state(event=None):
+            raw_sel = self.resolve_raw_profile_key(cb_prof.get().strip())
+            if self.is_forever_profile_key(raw_sel):
+                var_m.set(False)
+                chk_m.configure(state="disabled", text="Mythic+ (N/A Forever)")
+            else:
+                chk_m.configure(state="normal", text="Mythic+")
+
+        cb_prof.bind("<<ComboboxSelected>>", _sync_modal_mplus_state)
+        _sync_modal_mplus_state()
+
         # Modal Action Buttons
         modal_btn_frame = ttk.Frame(card, style="Panel.TFrame")
         modal_btn_frame.pack(fill="x", padx=15, pady=(15, 10))
@@ -1242,7 +1267,8 @@ start "" "{installed_exe_str}"
             api_key = ent_key.get().strip()
             group_id = ent_group.get().strip()
             selected_disp_prof = cb_prof.get().strip()
-            raw_prof_key = getattr(self, "profile_display_map", {}).get(selected_disp_prof, selected_disp_prof)
+            raw_prof_key = self.resolve_raw_profile_key(selected_disp_prof)
+            is_forever_target = self.is_forever_profile_key(raw_prof_key)
 
             if not api_key:
                 self.show_toast_banner("Please enter a valid API Key / Token.", toast_type="error")
@@ -1259,7 +1285,7 @@ start "" "{installed_exe_str}"
                 "sync_roster": var_r.get(),
                 "sync_calendar": var_c.get(),
                 "sync_alts": var_a.get(),
-                "sync_mplus": var_m.get()
+                "sync_mplus": False if is_forever_target else var_m.get()
             }
 
             if is_edit:
@@ -1443,16 +1469,16 @@ start "" "{installed_exe_str}"
         self.cb_team_epgp_sched.grid(row=2, column=3, sticky="w", padx=(8, 0), pady=4)
         self.cb_team_epgp_sched.bind("<<ComboboxSelected>>", lambda e: [self._save_current_team_view(), self.save_settings()])
 
-        # Row 3: Mythic+ Channel & Schedule
-        lbl_mplus_c = ttk.Label(grid_t, text="Mythic+ Channel:", style="Panel.TLabel")
-        lbl_mplus_c.grid(row=3, column=0, sticky="w", pady=4)
+        # Row 3: Mythic+ Channel & Schedule (Retail only; disabled automatically for WoW: Forever teams)
+        self.lbl_mplus_c = ttk.Label(grid_t, text="Mythic+ Channel:", style="Panel.TLabel")
+        self.lbl_mplus_c.grid(row=3, column=0, sticky="w", pady=4)
         self.cb_team_mplus_ch = ttk.Combobox(grid_t, values=[], width=22)
         self.cb_team_mplus_ch.grid(row=3, column=1, sticky="w", padx=(8, 15), pady=4)
         self.cb_team_mplus_ch.bind("<<ComboboxSelected>>", lambda e: [self._save_current_team_view(), self.save_settings()])
         self.cb_team_mplus_ch.bind("<FocusOut>", lambda e: [self._save_current_team_view(), self.save_settings()])
 
-        lbl_mplus_s = ttk.Label(grid_t, text="Mythic+ Schedule:", style="Panel.TLabel")
-        lbl_mplus_s.grid(row=3, column=2, sticky="w", pady=4)
+        self.lbl_mplus_s = ttk.Label(grid_t, text="Mythic+ Schedule:", style="Panel.TLabel")
+        self.lbl_mplus_s.grid(row=3, column=2, sticky="w", pady=4)
         self.cb_team_mplus_sched = ttk.Combobox(grid_t, values=["Tuesday Post-Reset (Default)", "Daily", "On M+ Import", "Disabled"], state="readonly", width=22)
         self.cb_team_mplus_sched.grid(row=3, column=3, sticky="w", padx=(8, 0), pady=4)
         self.cb_team_mplus_sched.bind("<<ComboboxSelected>>", lambda e: [self._save_current_team_view(), self.save_settings()])
@@ -1461,16 +1487,28 @@ start "" "{installed_exe_str}"
         opts_bar = ttk.Frame(card, style="Panel.TFrame")
         opts_bar.pack(fill="x", padx=12, pady=(6, 10))
 
+        opts_left = ttk.Frame(opts_bar, style="Panel.TFrame")
+        opts_left.pack(side="left", fill="x", expand=True)
+
         self.var_sync_on_import = tk.BooleanVar(value=self.settings.get("sync_on_import", True))
-        chk_imp = ttk.Checkbutton(opts_bar, text=self.L("chk_sync_on_import"), variable=self.var_sync_on_import)
-        chk_imp.pack(side="left", padx=(0, 15))
+        chk_imp = ttk.Checkbutton(opts_left, text=self.L("chk_sync_on_import"), variable=self.var_sync_on_import)
+        chk_imp.grid(row=0, column=0, sticky="w", padx=(0, 16), pady=1)
 
         self.var_pin_update_mode = tk.BooleanVar(value=self.settings.get("pin_update_mode", True))
-        chk_pin = ttk.Checkbutton(opts_bar, text="Edit Pinned Message Mode", variable=self.var_pin_update_mode)
-        chk_pin.pack(side="left")
+        chk_pin = ttk.Checkbutton(opts_left, text="Edit Pinned Message Mode", variable=self.var_pin_update_mode)
+        chk_pin.grid(row=0, column=1, sticky="w", pady=1)
+
+        self.var_team_include_alts = tk.BooleanVar(value=bool(self.settings.get("discord_include_alts", False)))
+        self.chk_team_include_alts = ttk.Checkbutton(
+            opts_left,
+            text=self.L("chk_discord_include_alts"),
+            variable=self.var_team_include_alts,
+            command=lambda: [self._save_current_team_view(), self.save_settings()]
+        )
+        self.chk_team_include_alts.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         self.btn_sync_now = ttk.Button(opts_bar, text=self.L("btn_sync_now"), style="Accent.TButton", command=self.trigger_discord_sync)
-        self.btn_sync_now.pack(side="right")
+        self.btn_sync_now.pack(side="right", anchor="center")
 
         # Initialize Team Settings Map from Config JSON
         self.team_settings_data = self.settings.get("team_discord_settings", {})
@@ -1506,34 +1544,72 @@ start "" "{installed_exe_str}"
         scrollbar.pack(side="right", fill="y")
         self.txt_console.configure(yscrollcommand=scrollbar.set)
 
+    def is_forever_profile_key(self, prof_key):
+        try:
+            return rlm_wowaudit_sync.is_forever_profile(prof_key)
+        except Exception:
+            s = str(prof_key or "").strip()
+            return s.startswith("::") or s.lower().startswith("[forever]") or "--" in s.split("::")[-1]
+
+    def resolve_raw_profile_key(self, display_or_raw):
+        val = str(display_or_raw or "").strip()
+        return getattr(self, "profile_display_map", {}).get(val, val)
+
+    def resolve_display_profile_name(self, raw_key):
+        val = str(raw_key or "").strip()
+        if not val:
+            return ""
+        for disp, raw in getattr(self, "profile_display_map", {}).items():
+            if raw == val:
+                return disp
+        try:
+            return rlm_wowaudit_sync.format_profile_display_name(val, include_badge=True)
+        except Exception:
+            return val
+
     def load_profile_choices(self):
         wow_path = self.ent_wow_path.get().strip() if hasattr(self, "ent_wow_path") else self.settings.get("wow_path", "")
-        if not wow_path:
-            return []
+        self.profile_display_map = getattr(self, "profile_display_map", {}) or {}
         try:
-            return rlm_wowaudit_sync.locate_sv_path(wow_path) and rlm_wowaudit_sync.get_rlm_profiles(wow_path) or []
+            raw_choices = rlm_wowaudit_sync.get_rlm_profiles(wow_path) if wow_path else rlm_wowaudit_sync.get_rlm_profiles(None)
         except Exception:
-            return []
+            raw_choices = []
 
-    def refresh_profile_dropdown(self, event=None):
-        raw_choices = self.load_profile_choices()
         self.profile_display_map = {}
         display_choices = []
         for raw in raw_choices:
-            key = raw.split(" / ", 1)[1] if " / " in raw else raw
-            if "::" in key:
-                realm, profile = key.split("::", 1)
-                parts = profile.rsplit("-", 1)
-                display = f"{parts[0]} - {parts[1]}" if len(parts) == 2 else profile
-            else:
-                display = key
+            try:
+                display = rlm_wowaudit_sync.format_profile_display_name(raw, include_badge=True)
+            except Exception:
+                display = raw
             self.profile_display_map[display] = raw
             display_choices.append(display)
-            
-        if hasattr(self, "cb_provider_profile"):
-            self.cb_provider_profile.configure(values=display_choices)
-            if display_choices:
-                self.cb_provider_profile.set(display_choices[0])
+        return display_choices
+
+    def refresh_profile_dropdown(self, event=None):
+        display_choices = self.load_profile_choices()
+
+        if hasattr(self, "cb_provider_profile") and self.cb_provider_profile:
+            try:
+                if self.cb_provider_profile.winfo_exists():
+                    self.cb_provider_profile.configure(values=display_choices)
+                    if display_choices and self.cb_provider_profile.get() not in display_choices:
+                        self.cb_provider_profile.set(display_choices[0])
+            except Exception:
+                pass
+
+        if hasattr(self, "cb_active_team") and self.cb_active_team:
+            try:
+                if self.cb_active_team.winfo_exists():
+                    vals = display_choices if display_choices else ["Default Guild Team"]
+                    cur = self.cb_active_team.get()
+                    self.cb_active_team.configure(values=vals)
+                    if cur not in vals:
+                        self.cb_active_team.set(vals[0])
+                        raw_k = self.resolve_raw_profile_key(vals[0])
+                        self._load_team_view(raw_k)
+            except Exception:
+                pass
 
     def update_providers_listbox(self):
         if not hasattr(self, "lst_providers"):
@@ -1543,19 +1619,24 @@ start "" "{installed_exe_str}"
             ptype = p.get("provider", "wowaudit").upper()
             name = p.get("name", "Guild")
             raw_prof = p.get("rlm_profile_key") or p.get("mapped_profile", "")
-            profile = raw_prof.split("::")[-1] if raw_prof else "Default"
+            is_forever = self.is_forever_profile_key(raw_prof)
+            profile = self.resolve_display_profile_name(raw_prof) if raw_prof else "Default"
             scope = []
             if p.get("sync_roster", True): scope.append("Roster")
             if p.get("sync_calendar", True): scope.append("Calendar")
             if p.get("sync_alts", True): scope.append("Alts")
-            if p.get("sync_mplus", True): scope.append("M+")
+            if (not is_forever) and p.get("sync_mplus", True): scope.append("M+")
             scope_str = "+".join(scope) if scope else "None"
             
             epgp_ch = p.get("epgp_channel", "epgp-standings")
-            mplus_ch = p.get("mplus_channel", "mplus-leaderboard")
             key_override = " (Custom Key)" if p.get("discord_sync_key") else ""
+            if is_forever:
+                discord_str = f"Discord: #{epgp_ch}{key_override}"
+            else:
+                mplus_ch = p.get("mplus_channel", "mplus-leaderboard")
+                discord_str = f"Discord: #{epgp_ch} & #{mplus_ch}{key_override}"
             
-            self.lst_providers.insert(tk.END, f"[{ptype}] {name} ➔ {profile} ({scope_str}) | Discord: #{epgp_ch} & #{mplus_ch}{key_override}")
+            self.lst_providers.insert(tk.END, f"[{ptype}] {name} ➔ {profile} ({scope_str}) | {discord_str}")
 
     def test_provider_connection(self):
         sel = self.lst_providers.curselection() if hasattr(self, "lst_providers") else None
@@ -1730,6 +1811,8 @@ start "" "{installed_exe_str}"
             self.settings["mplus_schedule"] = self.cb_mplus_schedule.get().strip()
         if hasattr(self, "var_pin_update_mode"):
             self.settings["pin_update_mode"] = self.var_pin_update_mode.get()
+        if hasattr(self, "var_team_include_alts"):
+            self.settings["discord_include_alts"] = bool(self.var_team_include_alts.get())
 
         # Save current window geometry (width, height, position X, Y)
         try:
@@ -1759,33 +1842,50 @@ start "" "{installed_exe_str}"
             if not hasattr(self, "team_settings_data") or self.team_settings_data is None:
                 self.team_settings_data = self.settings.get("team_discord_settings", {})
             
+            is_forever = self.is_forever_profile_key(self.current_team_key)
             key_val = self.ent_team_key.get().strip() if hasattr(self, "ent_team_key") else ""
             epgp_ch_clean = self.cb_team_epgp_ch.get().strip().lstrip("#") if hasattr(self, "cb_team_epgp_ch") else ""
-            mplus_ch_clean = self.cb_team_mplus_ch.get().strip().lstrip("#") if hasattr(self, "cb_team_mplus_ch") else ""
+            mplus_ch_clean = "" if is_forever else (self.cb_team_mplus_ch.get().strip().lstrip("#") if hasattr(self, "cb_team_mplus_ch") else "")
+            mplus_sched_val = "Disabled" if is_forever else (self.cb_team_mplus_sched.get().strip() if hasattr(self, "cb_team_mplus_sched") else "")
+            include_alts_val = bool(self.var_team_include_alts.get()) if hasattr(self, "var_team_include_alts") else bool(self.settings.get("discord_include_alts", False))
             entry = {
                 "discord_sync_key": key_val,
                 "epgp_channel": epgp_ch_clean,
                 "mplus_channel": mplus_ch_clean,
                 "epgp_schedule": self.cb_team_epgp_sched.get().strip() if hasattr(self, "cb_team_epgp_sched") else "",
-                "mplus_schedule": self.cb_team_mplus_sched.get().strip() if hasattr(self, "cb_team_mplus_sched") else ""
+                "mplus_schedule": mplus_sched_val,
+                "include_alts": include_alts_val
             }
             self.team_settings_data[self.current_team_key] = entry
             short_key = self.current_team_key.split("::")[-1]
             self.team_settings_data[short_key] = entry
             self.settings["team_discord_settings"] = self.team_settings_data
+            self.settings["discord_include_alts"] = include_alts_val
 
     def _load_team_view(self, team_key):
         self.current_team_key = team_key
-        display_name = next((disp for disp, raw in getattr(self, "profile_display_map", {}).items() if raw == team_key), team_key)
+        is_forever = self.is_forever_profile_key(team_key)
+        display_name = self.resolve_display_profile_name(team_key)
         if hasattr(self, "lbl_team_hdr"):
             self.lbl_team_hdr.configure(text=f"Discord Bot Settings: {display_name}")
 
-        p_data = getattr(self, "team_settings_data", {}).get(team_key, {}) or {}
+        short_key = team_key.split("::")[-1]
+        team_map = getattr(self, "team_settings_data", {}) or {}
+        p_data = team_map.get(team_key) or team_map.get(short_key) or {}
         key_val = p_data.get("discord_sync_key", "").strip() or self.settings.get("discord_sync_key", "").strip()
         epgp_ch = p_data.get("epgp_channel", "").strip()
         epgp_sch = p_data.get("epgp_schedule", "Post-Raid (On WoW Exit)")
-        mplus_ch = p_data.get("mplus_channel", "").strip()
-        mplus_sch = p_data.get("mplus_schedule", "Tuesday Post-Reset (Default)")
+        mplus_ch = "" if is_forever else p_data.get("mplus_channel", "").strip()
+        mplus_sch = "Disabled" if is_forever else p_data.get("mplus_schedule", "Tuesday Post-Reset (Default)")
+        inc_alts = bool(p_data.get("include_alts", self.settings.get("discord_include_alts", False)))
+
+        if hasattr(self, "var_team_include_alts"):
+            self.var_team_include_alts.set(inc_alts)
+
+        if hasattr(self, "lbl_mplus_c"):
+            self.lbl_mplus_c.configure(text="Mythic+ Channel (N/A):" if is_forever else "Mythic+ Channel:")
+        if hasattr(self, "lbl_mplus_s"):
+            self.lbl_mplus_s.configure(text="Mythic+ Schedule (N/A):" if is_forever else "Mythic+ Schedule:")
 
         if hasattr(self, "ent_team_key"):
             self.ent_team_key.delete(0, tk.END)
@@ -1795,15 +1895,19 @@ start "" "{installed_exe_str}"
         # Dropdowns should be completely BLANK unless a Discord sync key is linked & channels loaded
         if key_val and key_val != "YOUR_SYNC_KEY_HERE":
             default_epgp_vals = [epgp_ch] if epgp_ch else []
-            default_mplus_vals = [mplus_ch] if mplus_ch else []
+            default_mplus_vals = [mplus_ch] if (mplus_ch and not is_forever) else []
 
             if hasattr(self, "cb_team_epgp_ch"):
                 self.cb_team_epgp_ch.configure(values=default_epgp_vals)
                 self.cb_team_epgp_ch.set(epgp_ch)
 
             if hasattr(self, "cb_team_mplus_ch"):
-                self.cb_team_mplus_ch.configure(values=default_mplus_vals)
-                self.cb_team_mplus_ch.set(mplus_ch)
+                if is_forever:
+                    self.cb_team_mplus_ch.configure(values=[], state="disabled")
+                    self.cb_team_mplus_ch.set("")
+                else:
+                    self.cb_team_mplus_ch.configure(state="normal", values=default_mplus_vals)
+                    self.cb_team_mplus_ch.set(mplus_ch)
 
             self.fetch_channels_for_active_team()
         else:
@@ -1812,7 +1916,7 @@ start "" "{installed_exe_str}"
                 self.cb_team_epgp_ch.set("")
 
             if hasattr(self, "cb_team_mplus_ch"):
-                self.cb_team_mplus_ch.configure(values=[])
+                self.cb_team_mplus_ch.configure(values=[], state="disabled" if is_forever else "normal")
                 self.cb_team_mplus_ch.set("")
 
             if hasattr(self, "lbl_team_status"):
@@ -1822,12 +1926,17 @@ start "" "{installed_exe_str}"
             self.cb_team_epgp_sched.set(epgp_sch)
 
         if hasattr(self, "cb_team_mplus_sched"):
-            self.cb_team_mplus_sched.set(mplus_sch)
+            if is_forever:
+                self.cb_team_mplus_sched.set("Disabled")
+                self.cb_team_mplus_sched.configure(state="disabled")
+            else:
+                self.cb_team_mplus_sched.configure(state="readonly")
+                self.cb_team_mplus_sched.set(mplus_sch)
 
     def _on_team_selected(self, event=None):
         self._save_current_team_view()
         selected_disp = self.cb_active_team.get().strip()
-        raw_key = getattr(self, "profile_display_map", {}).get(selected_disp, selected_disp)
+        raw_key = self.resolve_raw_profile_key(selected_disp)
         self._load_team_view(raw_key)
 
     def fetch_channels_for_active_team(self):
@@ -1933,9 +2042,12 @@ start "" "{installed_exe_str}"
             fg = FG_GOLD_BRIGHT if success else "#f39c12"
             self.lbl_team_status.configure(text=status_msg, foreground=fg)
 
-        p_data = getattr(self, "team_settings_data", {}).get(target_team_key, {}) or {}
+        is_forever = self.is_forever_profile_key(target_team_key)
+        short_key = target_team_key.split("::")[-1]
+        team_map = getattr(self, "team_settings_data", {}) or {}
+        p_data = team_map.get(target_team_key) or team_map.get(short_key) or {}
         saved_epgp = p_data.get("epgp_channel", "").strip()
-        saved_mplus = p_data.get("mplus_channel", "").strip()
+        saved_mplus = "" if is_forever else p_data.get("mplus_channel", "").strip()
 
         def match_saved_channel(saved_val):
             if not saved_val:
@@ -1954,15 +2066,19 @@ start "" "{installed_exe_str}"
                 self.cb_team_epgp_ch.set(match_saved_channel(cur_e))
                 
             if hasattr(self, "cb_team_mplus_ch"):
-                self.cb_team_mplus_ch.configure(values=channels_list)
-                cur_m = saved_mplus or self.cb_team_mplus_ch.get()
-                self.cb_team_mplus_ch.set(match_saved_channel(cur_m))
+                if is_forever:
+                    self.cb_team_mplus_ch.configure(values=[], state="disabled")
+                    self.cb_team_mplus_ch.set("")
+                else:
+                    self.cb_team_mplus_ch.configure(state="normal", values=channels_list)
+                    cur_m = saved_mplus or self.cb_team_mplus_ch.get()
+                    self.cb_team_mplus_ch.set(match_saved_channel(cur_m))
         else:
             if hasattr(self, "cb_team_epgp_ch"):
                 self.cb_team_epgp_ch.configure(values=[])
                 self.cb_team_epgp_ch.set("")
             if hasattr(self, "cb_team_mplus_ch"):
-                self.cb_team_mplus_ch.configure(values=[])
+                self.cb_team_mplus_ch.configure(values=[], state="disabled" if is_forever else "normal")
                 self.cb_team_mplus_ch.set("")
 
     def _on_channels_fetched(self, success, channels_list, status_msg):
@@ -1988,6 +2104,7 @@ start "" "{installed_exe_str}"
         if dir_selected:
             self.ent_wow_path.delete(0, tk.END)
             self.ent_wow_path.insert(0, os.path.normpath(dir_selected))
+            self.refresh_profile_dropdown()
 
     def on_language_changed(self, event=None):
         lang_str = self.cb_language.get()
@@ -2037,19 +2154,26 @@ start "" "{installed_exe_str}"
                 self.log_message("--- Starting Guild Roster, Calendar & Mythic+ Import ---")
                 self.log_message("==================================================")
 
-                # Step 1: Mythic+ Import (Standalone mode)
+                # Step 1: Mythic+ Import (Retail accounts only — WoW: Forever has no Mythic+)
                 try:
-                    self.log_message("--- [1/2] Importing Mythic+ Runs from Raider.IO ---")
                     import importlib
-                    import raidlootmatrix_mplus
-                    importlib.reload(raidlootmatrix_mplus)
-                    old_argv = sys.argv[:]
-                    sys.argv = [sys.argv[0], "--standalone"]
-                    try:
-                        raidlootmatrix_mplus.main()
-                    finally:
-                        sys.argv = old_argv
-                    self.log_message("✓ [1/2] Mythic+ Runs Import Completed Successfully!")
+                    import rlm_wowaudit_sync
+                    importlib.reload(rlm_wowaudit_sync)
+                    wow_path_cfg = self.settings.get("wow_path", "")
+                    retail_sv_files = rlm_wowaudit_sync.discover_sv_files(wow_path_cfg, include_forever=False, include_retail=True)
+                    if not retail_sv_files:
+                        self.log_message("ℹ️ [1/2] Skipping Mythic+ Import — WoW: Forever has no Mythic+ (no Retail rosters found).")
+                    else:
+                        self.log_message("--- [1/2] Importing Retail Mythic+ Runs from Raider.IO ---")
+                        import raidlootmatrix_mplus
+                        importlib.reload(raidlootmatrix_mplus)
+                        old_argv = sys.argv[:]
+                        sys.argv = [sys.argv[0], "--standalone"]
+                        try:
+                            raidlootmatrix_mplus.main()
+                        finally:
+                            sys.argv = old_argv
+                        self.log_message("✓ [1/2] Retail Mythic+ Runs Import Completed Successfully!")
                 except Exception as e:
                     self.log_message(f"❌ [1/2] Mythic+ Import Error: {e}")
 

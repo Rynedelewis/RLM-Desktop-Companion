@@ -62,8 +62,8 @@ def parse_lua_saved_variables(file_path):
     with open(file_path, "r", encoding="utf-8", errors="replace") as f:
         content = f.read()
         
-    # Remove single line comments
-    content = re.sub(r'--.*$', '', content, flags=re.MULTILINE)
+    # Remove standalone full-line Lua comments (do NOT strip '--' inside string literals like Forever "::Owner--Team" keys!)
+    content = re.sub(r'^\s*--.*$', '', content, flags=re.MULTILINE)
     
     # Locate RaidLootMatrixDB variable
     db_idx = content.find("RaidLootMatrixDB")
@@ -93,11 +93,14 @@ def parse_lua_saved_variables(file_path):
     
     # Extract profiles
     profiles = {}
-    # Profile keys are formatted as: ["Realm-Name::Profile-Name"] = { ... }
-    profile_pattern = re.compile(r'\["([^"]+::[^"]+)"\]\s*=')
+    # Profile keys are formatted as: ["Realm-Name::Profile-Name"] (Retail) or ["::Owner Name--Team Name"] (WoW: Forever)
+    profile_pattern = re.compile(r'\["([^"]*::[^"]+)"\]\s*=')
     
     for pm in profile_pattern.finditer(guild_block):
         profile_key = pm.group(1)
+        prof_suffix = profile_key.split("::", 1)[-1].strip()
+        if not prof_suffix or prof_suffix.lower() == "default":
+            continue
         profile_text, _ = extract_block(guild_block, pm.end())
         if not profile_text:
             continue
@@ -114,6 +117,11 @@ def parse_lua_saved_variables(file_path):
         # Player entries are formatted as: ["PlayerName-Realm"] = { ... } or ["FirstName LastName"] = { ... }
         player_pattern = re.compile(r'\["([^"]+-[^"]+|[^"\s]+\s+[^"]+)"\]\s*=')
         
+        try:
+            file_mtime = float(os.path.getmtime(file_path))
+        except Exception:
+            file_mtime = 0.0
+
         roster = {}
         for pl_m in player_pattern.finditer(roster_text):
             player_name = pl_m.group(1)
@@ -127,6 +135,7 @@ def parse_lua_saved_variables(file_path):
             is_alt = False
             main_name = ""
             deleted = False
+            last_ts = 0
             
             # ep
             ep_m = re.search(r'\["ep"\]\s*=\s*([0-9.-]+)', player_text)
@@ -151,15 +160,24 @@ def parse_lua_saved_variables(file_path):
             # deleted
             del_m = re.search(r'\["deleted"\]\s*=\s*(true|false)', player_text)
             if del_m: deleted = del_m.group(1) == "true"
+
+            # last ledger/roster mutation timestamp
+            last_m = re.search(r'\["last"\]\s*=\s*(\d+)', player_text)
+            if last_m: last_ts = int(last_m.group(1))
+
+            if main_name and main_name.strip().lower() != player_name.strip().lower():
+                is_alt = True
             
-            if not deleted:
-                roster[player_name] = {
-                    "ep": ep,
-                    "gp": gp,
-                    "class": player_class,
-                    "isAlt": is_alt,
-                    "mainName": main_name
-                }
+            roster[player_name] = {
+                "ep": ep,
+                "gp": gp,
+                "class": player_class,
+                "isAlt": is_alt,
+                "mainName": main_name,
+                "deleted": deleted,
+                "last": last_ts,
+                "_mtime": file_mtime,
+            }
         
         if roster:
             profiles[profile_key] = roster
@@ -175,9 +193,12 @@ def extract_raid_end_timestamps(file_path):
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
 
-        profile_pattern = re.compile(r'\["([^"]+::[^"]+)"\]\s*=')
+        profile_pattern = re.compile(r'\["([^"]*::[^"]+)"\]\s*=')
         for pm in profile_pattern.finditer(content):
             profile_key = pm.group(1)
+            prof_suffix = profile_key.split("::", 1)[-1].strip()
+            if not prof_suffix or prof_suffix.lower() == "default":
+                continue
             profile_text, _ = extract_block(content, pm.end())
             if not profile_text:
                 continue
@@ -259,9 +280,15 @@ def main():
         except Exception as e:
             print(f"[WARNING] Failed to load config from {config_path}: {e}")
 
-    # 2. Resolve SavedVariables paths
+    # 2. Resolve SavedVariables paths across both _retail_ and _forever_
     sv_files = []
-    if wow_path:
+    try:
+        import rlm_wowaudit_sync
+        sv_files = rlm_wowaudit_sync.discover_sv_files(wow_path, include_forever=True, include_retail=True)
+    except Exception as e:
+        print(f"[WARNING] Multi-client auto-scan fallback notice: {e}")
+
+    if not sv_files and wow_path:
         p = pathlib.Path(wow_path)
         if p.exists():
             if p.name == "SavedVariables" and (p / "RaidLootMatrix.lua").exists():
@@ -293,22 +320,97 @@ def main():
             except Exception:
                 pass
 
+    if sv_files:
+        excluded_test_flavors = {"_ptr_", "_xptr_", "_beta_", "_classic_beta_"}
+        explicit_test_flavor = False
+        if wow_path:
+            try:
+                explicit_test_flavor = any(pt.lower() in excluded_test_flavors for pt in pathlib.Path(wow_path).parts)
+            except Exception:
+                explicit_test_flavor = False
+        if not explicit_test_flavor:
+            filtered_sv = []
+            for f in sv_files:
+                try:
+                    pts = {pt.lower() for pt in pathlib.Path(f).parts}
+                    if pts & excluded_test_flavors:
+                        continue
+                except Exception:
+                    pass
+                filtered_sv.append(f)
+            if filtered_sv:
+                sv_files = filtered_sv
+
+        def _safe_mtime(path_obj):
+            try:
+                return float(os.path.getmtime(path_obj))
+            except Exception:
+                return 0.0
+
+        sv_files = sorted(sv_files, key=_safe_mtime)
+
     if not sv_files:
         print("❌ Error: Could not locate your 'RaidLootMatrix.lua' SavedVariables file.")
         print("To fix this, please run 'Run RLM Importer UI.bat' first and configure your")
         print("World of Warcraft directory or WTF Path in the settings.")
         prompt_exit(1)
 
-    # 3. Parse EPGP and Roster data across all accounts
+    def _check_is_forever(p_key, sv_file=None):
+        try:
+            import rlm_wowaudit_sync
+            return rlm_wowaudit_sync.is_forever_profile(p_key, sv_file)
+        except Exception:
+            return str(p_key).startswith("::") or "--" in str(p_key).split("::")[-1]
+
+    # 3. Parse EPGP and Roster data across all accounts (Retail & WoW: Forever)
     all_profiles = {}
+    forever_profiles = set()
     try:
+        raw_merged_profiles = {}
         for sv_file in sv_files:
             profiles = parse_lua_saved_variables(sv_file)
             for p_key, roster in profiles.items():
-                if p_key not in all_profiles:
-                    all_profiles[p_key] = {}
+                if _check_is_forever(p_key, sv_file):
+                    forever_profiles.add(p_key)
+                if p_key not in raw_merged_profiles:
+                    raw_merged_profiles[p_key] = {}
+                target_roster = raw_merged_profiles[p_key]
                 for char_name, char_data in roster.items():
-                    all_profiles[p_key][char_name] = char_data
+                    existing = target_roster.get(char_name)
+                    if existing is None:
+                        target_roster[char_name] = dict(char_data)
+                    else:
+                        inc_rank = (int(char_data.get("last", 0)), float(char_data.get("_mtime", 0.0)))
+                        cur_rank = (int(existing.get("last", 0)), float(existing.get("_mtime", 0.0)))
+                        if inc_rank >= cur_rank:
+                            target_roster[char_name] = dict(char_data)
+
+        for p_key, merged_roster in raw_merged_profiles.items():
+            active_roster = {}
+            for char_name, char_data in merged_roster.items():
+                if char_data.get("deleted", False):
+                    continue
+                active_roster[char_name] = {
+                    "ep": float(char_data.get("ep", 0.0)),
+                    "gp": float(char_data.get("gp", 0.0)),
+                    "class": char_data.get("class", "Unknown"),
+                    "isAlt": bool(char_data.get("isAlt", False)),
+                    "mainName": char_data.get("mainName", ""),
+                }
+
+            # Inherit Main's EP/GP on linked Alts whose raw table uses ApplyAltMetatable in-game (ep=0, gp=0 on disk)
+            ci_lookup = {cn.lower(): cn for cn in active_roster}
+            for char_name, char_data in active_roster.items():
+                if char_data.get("isAlt", False) and char_data.get("ep", 0.0) == 0.0 and char_data.get("gp", 0.0) == 0.0:
+                    m_raw = (char_data.get("mainName") or "").strip().lower()
+                    matched_main = ci_lookup.get(m_raw)
+                    if matched_main and matched_main != char_name:
+                        main_entry = active_roster[matched_main]
+                        char_data["ep"] = main_entry.get("ep", 0.0)
+                        char_data["gp"] = main_entry.get("gp", 0.0)
+
+            if active_roster:
+                all_profiles[p_key] = active_roster
                     
         if not all_profiles:
             print("❌ Error: No EPGP profiles or rosters found in the file(s).")
@@ -316,7 +418,10 @@ def main():
             
         print(f"Successfully parsed {len(all_profiles)} database profiles across all accounts.")
         for p_key, roster in all_profiles.items():
-            print(f" - Profile '{p_key.split('::')[-1]}' ({len(roster)} characters)")
+            badge = "[Forever]" if p_key in forever_profiles else "[Retail]"
+            mains_cnt = sum(1 for cd in roster.values() if not cd.get("isAlt", False))
+            alts_cnt = len(roster) - mains_cnt
+            print(f" - {badge} Profile '{p_key.split('::')[-1]}' ({mains_cnt} mains, {alts_cnt} alts)")
 
     except Exception as e:
         print(f"❌ Error parsing Lua SavedVariables: {e}")
@@ -343,78 +448,61 @@ def main():
 
     # 4. Check per-team Sync Keys and upload standings for each configured team
     team_settings = cfg.get("team_discord_settings", {})
+    has_any_per_team_key = any(
+        isinstance(tv, dict) and tv.get("discord_sync_key", "").strip() not in ("", "YOUR_SYNC_KEY_HERE")
+        for tv in team_settings.values()
+    )
     synced_any = False
-
-    # Build Mythic+ leaderboard summary for active roster
     mplus_leaderboard = {}
-    try:
-        import raidlootmatrix_mplus
-        print("Fetching Mythic+ scores and dungeon summaries from Raider.IO...")
-        for p_key, roster in all_profiles.items():
-            mplus_leaderboard[p_key] = []
-            for char_name in list(roster.keys())[:30]:
-                if "-" in char_name:
-                    cname, crealm = char_name.split("-", 1)
-                else:
-                    cname, crealm = char_name, "Whisperwind"
-                
-                res = getattr(raidlootmatrix_mplus, "fetch_runs_with_score", None)
-                if callable(res):
-                    runs, score_val = res(cname, crealm, max_recent=5)
-                else:
-                    runs, score_val = raidlootmatrix_mplus.fetch_runs(cname, crealm, max_recent=5), 0.0
+    processed_profile_uploads = set()
 
-                highest_level = max([r.get("mythic_level", 0) for r in runs], default=0)
-                mplus_leaderboard[p_key].append({
-                    "name": char_name,
-                    "score": score_val,
-                    "highest_level": highest_level,
-                    "recent_runs": [
-                        {
-                            "dungeon": r.get("_dungeon_name", "Unknown"),
-                            "level": r.get("mythic_level", 0),
-                            "timed": (r.get("num_keystone_upgrades", 0) > 0)
-                        } for r in runs[:3]
-                    ]
-                })
-    except Exception as e:
-        print(f"[WARNING] Could not fetch Raider.IO M+ leaderboard data: {e}")
-
-    processed_team_keys = set()
     for profile_key, roster in all_profiles.items():
-        p_cfg = team_settings.get(profile_key, {})
-        if not p_cfg:
-            for tk, tval in team_settings.items():
-                if tk and (tk in profile_key or profile_key in tk or tk.split("::")[-1] in profile_key):
-                    p_cfg = tval
-                    break
+        is_forever = (profile_key in forever_profiles) or _check_is_forever(profile_key)
+        short_prof = profile_key.split("::")[-1]
 
-        team_key = p_cfg.get("discord_sync_key") or (sync_key if sync_key != "YOUR_SYNC_KEY_HERE" else "")
-        if not team_key:
-            for tval in team_settings.values():
-                k_candidate = tval.get("discord_sync_key", "").strip()
-                if k_candidate and k_candidate != "YOUR_SYNC_KEY_HERE":
-                    team_key = k_candidate
-                    break
-        display_name = profile_key.split("::")[-1]
+        p_cfg = team_settings.get(profile_key)
+        if p_cfg is None and short_prof in team_settings:
+            p_cfg = team_settings.get(short_prof)
+        if p_cfg is None:
+            p_cfg = {}
+            for tk_k, tval in team_settings.items():
+                if tk_k and isinstance(tval, dict):
+                    tk_short = tk_k.split("::")[-1]
+                    if tk_short and tk_short == short_prof:
+                        p_cfg = tval
+                        break
 
-        if not team_key:
+        team_key = (p_cfg.get("discord_sync_key") or "").strip()
+        if not team_key and not has_any_per_team_key:
+            if sync_key and sync_key != "YOUR_SYNC_KEY_HERE":
+                team_key = sync_key
+
+        display_name = short_prof.replace("--", " - ") if is_forever else short_prof
+
+        if not team_key or team_key == "YOUR_SYNC_KEY_HERE":
             print(f"ℹ️ Skipping team '{display_name}': No Sync Key set for this team in Discord Bot tab.")
             continue
 
-        if team_key in processed_team_keys:
+        upload_pair = (team_key, profile_key)
+        if upload_pair in processed_profile_uploads:
             continue
-        processed_team_keys.add(team_key)
+        processed_profile_uploads.add(upload_pair)
 
-        team_profiles = {profile_key: roster}
+        include_alts = bool(p_cfg.get("include_alts", cfg.get("discord_include_alts", False)))
+        if include_alts:
+            filtered_roster = dict(roster)
+        else:
+            filtered_roster = {cn: cd for cn, cd in roster.items() if not cd.get("isAlt", False)}
+
+        team_profiles = {profile_key: filtered_roster}
         epgp_ch_clean = (p_cfg.get("epgp_channel") or cfg.get("epgp_channel") or "").strip().lstrip("#")
-        mplus_ch_clean = (p_cfg.get("mplus_channel") or cfg.get("mplus_channel") or "").strip().lstrip("#")
+        mplus_ch_clean = "" if is_forever else (p_cfg.get("mplus_channel") or cfg.get("mplus_channel") or "").strip().lstrip("#")
 
         epgp_sched = p_cfg.get("epgp_schedule", "Post-Raid (On WoW Exit)")
-        mplus_sched = p_cfg.get("mplus_schedule", "Tuesday Post-Reset (Default)")
+        mplus_sched = "Disabled" if is_forever else p_cfg.get("mplus_schedule", "Tuesday Post-Reset (Default)")
 
         should_send_epgp = True
-        should_send_mplus = True
+        should_send_mplus = (not is_forever) and bool(mplus_ch_clean)
 
         if "--force" not in sys.argv:
             # 1. EPGP Schedule Check
@@ -433,27 +521,69 @@ def main():
                 elif latest_ts > last_ts:
                     new_posted_ends[profile_key] = latest_ts
 
-            # 2. Mythic+ Schedule Check
-            if mplus_sched == "Disabled":
-                should_send_mplus = False
-            elif mplus_sched == "Tuesday Post-Reset (Default)":
-                if datetime.now().weekday() != 1 and "--mplus-reset" not in sys.argv:
+            # 2. Mythic+ Schedule Check (Retail only)
+            if not is_forever:
+                if mplus_sched == "Disabled":
                     should_send_mplus = False
-                    print(f"ℹ️ Skipping Mythic+ post for '{display_name}': Schedule is 'Tuesday Post-Reset' and today is not Tuesday.")
+                elif mplus_sched == "Tuesday Post-Reset (Default)":
+                    if datetime.now().weekday() != 1 and "--mplus-reset" not in sys.argv:
+                        should_send_mplus = False
+                        print(f"ℹ️ Skipping Mythic+ post for '{display_name}': Schedule is 'Tuesday Post-Reset' and today is not Tuesday.")
 
         if not should_send_epgp:
             epgp_ch_clean = ""
-        if not should_send_mplus:
+        if not should_send_mplus or is_forever:
             mplus_ch_clean = ""
 
         if not epgp_ch_clean and not mplus_ch_clean:
             print(f"ℹ️ No channel targets active for team '{display_name}' for this sync run — skipping HTTP post.")
             continue
 
-        team_mplus = {profile_key: mplus_leaderboard.get(profile_key, [])}
+        # Fetch Raider.IO Mythic+ leaderboard ONLY for Retail teams actively posting M+
+        mplus_cache_key = (profile_key, include_alts)
+        if not is_forever and mplus_ch_clean and mplus_cache_key not in mplus_leaderboard:
+            mplus_leaderboard[mplus_cache_key] = []
+            try:
+                import raidlootmatrix_mplus
+                print(f"Fetching Mythic+ scores from Raider.IO for Retail team '{display_name}' ({'Mains + Alts' if include_alts else 'Mains Only'})...")
+                ordered_chars = sorted(
+                    filtered_roster.keys(),
+                    key=lambda k: (1 if filtered_roster[k].get("isAlt", False) else 0, k.lower())
+                )
+                for char_name in ordered_chars[:50]:
+                    if "-" not in char_name:
+                        continue
+                    char_meta = filtered_roster.get(char_name, {})
+                    cname, crealm = char_name.split("-", 1)
+                    res = getattr(raidlootmatrix_mplus, "fetch_runs_with_score", None)
+                    if callable(res):
+                        runs, score_val = res(cname, crealm, max_recent=5)
+                    else:
+                        runs, score_val = raidlootmatrix_mplus.fetch_runs(cname, crealm, max_recent=5), 0.0
+
+                    highest_level = max([r.get("mythic_level", 0) for r in runs], default=0)
+                    mplus_leaderboard[mplus_cache_key].append({
+                        "name": char_name,
+                        "isAlt": bool(char_meta.get("isAlt", False)),
+                        "mainName": char_meta.get("mainName", ""),
+                        "score": score_val,
+                        "highest_level": highest_level,
+                        "recent_runs": [
+                            {
+                                "dungeon": r.get("_dungeon_name", "Unknown"),
+                                "level": r.get("mythic_level", 0),
+                                "timed": (r.get("num_keystone_upgrades", 0) > 0)
+                            } for r in runs[:3]
+                        ]
+                    })
+            except Exception as e:
+                print(f"[WARNING] Could not fetch Raider.IO M+ leaderboard data: {e}")
+
+        team_mplus = {} if is_forever else {profile_key: mplus_leaderboard.get(mplus_cache_key, [])}
         payload = {
             "timestamp": int(time.time()),
             "profiles": team_profiles,
+            "include_alts": include_alts,
             "epgp_channel": epgp_ch_clean,
             "epgp_schedule": epgp_sched,
             "mplus_channel": mplus_ch_clean,
@@ -467,7 +597,8 @@ def main():
             "Content-Type": "application/json"
         }
 
-        print(f"\nUploading standings data for team '{display_name}' to {sync_url}...")
+        print(f"\nUploading standings data for team '{display_name}' ({'WoW: Forever' if is_forever else 'Retail'}) to {sync_url}...")
+        print(f"  • Roster Mode: {'Mains + Alt Characters' if include_alts else 'Mains Only (Alts Hidden)'}")
         epgp_target = payload["epgp_channel"]
         mplus_target = payload["mplus_channel"]
         if epgp_target:
@@ -475,7 +606,9 @@ def main():
         else:
             print(f"  • EPGP Standings Target: (Not configured — skipping EPGP post)")
 
-        if mplus_target:
+        if is_forever:
+            print("  • Mythic+ Leaderboard Target: (N/A — WoW: Forever)")
+        elif mplus_target:
             print(f"  • Mythic+ Leaderboard Target: #{mplus_target}")
         else:
             print(f"  • Mythic+ Leaderboard Target: (Not configured — skipping M+ post)")

@@ -64,13 +64,75 @@ def get_guild_by_sync_key(key):
             return guild_id
     return None
 
+def is_forever_profile_key(prof_key):
+    if not prof_key:
+        return False
+    raw = str(prof_key).strip()
+    if raw.startswith("::"):
+        return True
+    if "::" in raw:
+        realm_part, prof_part = raw.split("::", 1)
+        if not realm_part.strip() or "--" in prof_part:
+            return True
+    elif "--" in raw:
+        return True
+    return False
+
+
+def extract_team_display_name(prof_key):
+    raw_team = str(prof_key or "").split("::")[-1]
+    if "--" in raw_team:
+        return raw_team.split("--", 1)[-1].strip() or raw_team
+    if "-" in raw_team:
+        return raw_team.rsplit("-", 1)[-1].strip() or raw_team
+    return raw_team
+
+
+def format_discord_player_name(name, is_forever=False, max_len=None):
+    raw = str(name or "").strip()
+    clean = raw if is_forever else raw.split("-")[0]
+    if max_len is not None:
+        return clean[:max_len]
+    return clean
+
+
+def resolve_player_epgp(data, roster):
+    ep = float(data.get("ep", 0) or 0)
+    gp = float(data.get("gp", 0) or 0)
+    if data.get("isAlt", False) and ep == 0 and gp == 0:
+        main_raw = str(data.get("mainName", "") or "").strip().lower()
+        if main_raw and isinstance(roster, dict):
+            for m_key, m_val in roster.items():
+                if str(m_key).strip().lower() == main_raw and isinstance(m_val, dict):
+                    ep = float(m_val.get("ep", 0) or 0)
+                    gp = float(m_val.get("gp", 0) or 0)
+                    break
+    eff_gp = gp if gp > 0 else 1.0
+    pr = ep / max(1.0, eff_gp)
+    return ep, eff_gp, pr
+
+
 def update_guild_data(guild_id, payload):
     db = load_db()
     guild_id_str = str(guild_id)
     if guild_id_str not in db["guilds"]:
         db["guilds"][guild_id_str] = {}
     
-    db["guilds"][guild_id_str]["profiles"] = payload.get("profiles", {})
+    include_alts = bool(payload.get("include_alts", False))
+    incoming_profiles = payload.get("profiles", {})
+    if isinstance(incoming_profiles, dict):
+        existing_profiles = db["guilds"][guild_id_str].get("profiles")
+        if not isinstance(existing_profiles, dict):
+            existing_profiles = {}
+        existing_profiles.update(incoming_profiles)
+        db["guilds"][guild_id_str]["profiles"] = existing_profiles
+
+        prof_settings = db["guilds"][guild_id_str].get("profile_settings")
+        if not isinstance(prof_settings, dict):
+            prof_settings = {}
+        for prof_key in incoming_profiles.keys():
+            prof_settings[prof_key] = {"include_alts": include_alts}
+        db["guilds"][guild_id_str]["profile_settings"] = prof_settings
     db["guilds"][guild_id_str]["last_sync"] = payload.get("timestamp", 0)
     save_db(db)
 
@@ -252,6 +314,7 @@ class RLMHelperBot(commands.Bot):
             epgp_ch_raw = payload.get("epgp_channel", "").strip()
             mplus_ch_raw = payload.get("mplus_channel", "").strip()
             pin_mode = payload.get("pin_update_mode", True)
+            include_alts = bool(payload.get("include_alts", False))
 
             profiles = payload.get("profiles", {})
             mplus_data = payload.get("mplus_leaderboard", {})
@@ -273,8 +336,8 @@ class RLMHelperBot(commands.Bot):
                 target_ch = resolve_channel(epgp_ch_raw)
                 if target_ch:
                     for prof_key, roster in profiles.items():
-                        raw_team = prof_key.split("::")[-1]
-                        team_display = raw_team.rsplit("-", 1)[-1] if "-" in raw_team else raw_team
+                        is_forever = is_forever_profile_key(prof_key)
+                        team_display = extract_team_display_name(prof_key)
                         embed = discord.Embed(
                             title=f"👑 RaidLootMatrix EPGP Standings — {team_display}",
                             color=discord.Color.gold()
@@ -282,11 +345,9 @@ class RLMHelperBot(commands.Bot):
                         
                         player_list = []
                         for name, data in roster.items():
-                            if data.get("isAlt", False):
+                            if data.get("isAlt", False) and not include_alts:
                                 continue
-                            ep = data.get("ep", 0)
-                            gp = data.get("gp", 1)
-                            pr = ep / max(1, gp)
+                            ep, gp, pr = resolve_player_epgp(data, roster)
                             player_list.append((name, data.get("class", "Unknown"), ep, gp, pr))
                         
                         player_list.sort(key=lambda x: x[4], reverse=True)
@@ -294,11 +355,11 @@ class RLMHelperBot(commands.Bot):
                         
                         if top_players:
                             table_content = "```\n"
-                            table_content += f"{'Name':<20} {'EP':<9} {'GP':<9} {'PR'}\n"
-                            table_content += "-" * 48 + "\n"
+                            table_content += f"{'Name':<24} {'EP':<8} {'GP':<8} {'PR'}\n"
+                            table_content += "-" * 50 + "\n"
                             for name, cl, ep, gp, pr in top_players:
-                                clean_name = name.split("-")[0][:19]
-                                table_content += f"{clean_name:<20} {int(ep):<9} {int(gp):<9} {pr:.2f}\n"
+                                clean_name = format_discord_player_name(name, is_forever=is_forever, max_len=23)
+                                table_content += f"{clean_name:<24} {int(ep):<8} {int(gp):<8} {pr:.2f}\n"
                             table_content += "```"
                             embed.description = table_content
                         else:
@@ -314,47 +375,51 @@ class RLMHelperBot(commands.Bot):
                     avail_str = ", ".join([f"#{c.name}" for c in text_channels[:5]]) if text_channels else "None"
                     results["epgp"] = f"Channel '{epgp_ch_raw}' not found in server channels ({avail_str})"
 
-            # 2. Post/Update Mythic+ Leaderboard Embed
+            # 2. Post/Update Mythic+ Leaderboard Embed (Retail only — WoW: Forever has no Mythic+)
             if mplus_ch_raw and mplus_data:
-                target_ch = resolve_channel(mplus_ch_raw)
-                if target_ch:
-                    for prof_key, chars in mplus_data.items():
-                        raw_team = prof_key.split("::")[-1]
-                        team_display = raw_team.rsplit("-", 1)[-1] if "-" in raw_team else raw_team
-                        embed = discord.Embed(
-                            title=f"⚔️ RaidLootMatrix Mythic+ Leaderboard — {team_display}",
-                            color=discord.Color.purple()
-                        )
-                        
-                        chars_sorted = sorted(chars, key=lambda x: (x.get("score", 0.0), x.get("highest_level", 0)), reverse=True)[:35]
-                        if chars_sorted:
-                            table_content = "```\n"
-                            table_content += f"{'Name':<16} {'Score':<8} {'Best':<6} {'Top Runs'}\n"
-                            table_content += "-" * 48 + "\n"
-                            for c in chars_sorted:
-                                cname = c.get("name", "").split("-")[0][:15]
-                                score_val = c.get("score", 0.0)
-                                score_str = f"{score_val:.1f}" if score_val > 0 else "-"
-                                hlevel = f"+{c.get('highest_level', 0)}" if c.get('highest_level', 0) > 0 else "-"
-                                runs_list = c.get("recent_runs", [])
-                                runs_str = ", ".join([f"{r.get('dungeon','?')[:4]}+{r.get('level',0)}" for r in runs_list[:2]])
-                                if not runs_str:
-                                    runs_str = "No runs"
-                                table_content += f"{cname:<16} {score_str:<8} {hlevel:<6} {runs_str}\n"
-                            table_content += "```"
-                            embed.description = table_content
-                        else:
-                            embed.description = "No Mythic+ runs found for this roster."
+                retail_mplus = {pk: chs for pk, chs in mplus_data.items() if not is_forever_profile_key(pk)}
+                if retail_mplus:
+                    target_ch = resolve_channel(mplus_ch_raw)
+                    if target_ch:
+                        for prof_key, chars in retail_mplus.items():
+                            team_display = extract_team_display_name(prof_key)
+                            embed = discord.Embed(
+                                title=f"⚔️ RaidLootMatrix Mythic+ Leaderboard — {team_display}",
+                                color=discord.Color.purple()
+                            )
+                            
+                            visible_chars = [c for c in chars if include_alts or not c.get("isAlt", False)]
+                            chars_sorted = sorted(visible_chars, key=lambda x: (x.get("score", 0.0), x.get("highest_level", 0)), reverse=True)[:35]
+                            if chars_sorted:
+                                table_content = "```\n"
+                                table_content += f"{'Name':<16} {'Score':<8} {'Best':<6} {'Top Runs'}\n"
+                                table_content += "-" * 48 + "\n"
+                                for c in chars_sorted:
+                                    cname = c.get("name", "").split("-")[0][:15]
+                                    score_val = c.get("score", 0.0)
+                                    score_str = f"{score_val:.1f}" if score_val > 0 else "-"
+                                    hlevel = f"+{c.get('highest_level', 0)}" if c.get('highest_level', 0) > 0 else "-"
+                                    runs_list = c.get("recent_runs", [])
+                                    runs_str = ", ".join([f"{r.get('dungeon','?')[:4]}+{r.get('level',0)}" for r in runs_list[:2]])
+                                    if not runs_str:
+                                        runs_str = "No runs"
+                                    table_content += f"{cname:<16} {score_str:<8} {hlevel:<6} {runs_str}\n"
+                                table_content += "```"
+                                embed.description = table_content
+                            else:
+                                embed.description = "No Mythic+ runs found for this roster."
 
-                        embed.set_footer(text=f"Last Synced: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
-                        post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, f"Mythic+ Leaderboard — {team_display}")
-                        if post_err:
-                            results["mplus"] = f"Failed to post to #{target_ch.name}: {post_err}"
-                        else:
-                            results["mplus"] = f"Posted to #{target_ch.name}"
+                            embed.set_footer(text=f"Last Synced: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}")
+                            post_err = await self._post_or_pin_embed(target_ch, embed, pin_mode, f"Mythic+ Leaderboard — {team_display}")
+                            if post_err:
+                                results["mplus"] = f"Failed to post to #{target_ch.name}: {post_err}"
+                            else:
+                                results["mplus"] = f"Posted to #{target_ch.name}"
+                    else:
+                        avail_str = ", ".join([f"#{c.name}" for c in text_channels[:5]]) if text_channels else "None"
+                        results["mplus"] = f"Channel '{mplus_ch_raw}' not found in server channels ({avail_str})"
                 else:
-                    avail_str = ", ".join([f"#{c.name}" for c in text_channels[:5]]) if text_channels else "None"
-                    results["mplus"] = f"Channel '{mplus_ch_raw}' not found in server channels ({avail_str})"
+                    results["mplus"] = "Skipped (WoW: Forever has no Mythic+)"
 
             return results
         except Exception as e:
@@ -813,7 +878,10 @@ async def standings(ctx, *, team_name: str):
     
     # If we have synced data, render it!
     if active_roster:
-        profile_display = source_profile.split('::')[-1]
+        prof_settings = guild_entry.get("profile_settings", {}).get(source_profile, {})
+        include_alts = bool(prof_settings.get("include_alts", False))
+        is_forever = is_forever_profile_key(source_profile)
+        profile_display = extract_team_display_name(source_profile)
         embed = discord.Embed(
             title=L(ctx, "standings_title"),
             description=L(ctx, "standings_desc").format(profile=profile_display),
@@ -823,11 +891,9 @@ async def standings(ctx, *, team_name: str):
         # Sort players by PR descending (EP / GP)
         player_list = []
         for name, data in active_roster.items():
-            if data.get("isAlt", False):
-                continue  # Standings show main characters
-            ep = data.get("ep", 0)
-            gp = data.get("gp", 1)  # avoid division by zero
-            pr = ep / max(1, gp)
+            if data.get("isAlt", False) and not include_alts:
+                continue  # Standings show main characters unless Include Alts is toggled ON
+            ep, gp, pr = resolve_player_epgp(data, active_roster)
             player_list.append((name, data.get("class", "Unknown"), ep, gp, pr))
         
         player_list.sort(key=lambda x: x[4], reverse=True)
@@ -838,11 +904,11 @@ async def standings(ctx, *, team_name: str):
 
         top_players = player_list[:40]
         table_content = "```\n"
-        table_content += f"{'Name':<20} {'EP':<9} {'GP':<9} {'PR'}\n"
-        table_content += "-" * 48 + "\n"
+        table_content += f"{'Name':<24} {'EP':<8} {'GP':<8} {'PR'}\n"
+        table_content += "-" * 50 + "\n"
         for name, cl, ep, gp, pr in top_players:
-            clean_name = name.split("-")[0][:19]
-            table_content += f"{clean_name:<20} {int(ep):<9} {int(gp):<9} {pr:.2f}\n"
+            clean_name = format_discord_player_name(name, is_forever=is_forever, max_len=23)
+            table_content += f"{clean_name:<24} {int(ep):<8} {int(gp):<8} {pr:.2f}\n"
         table_content += "```"
         
         embed.description = table_content
@@ -886,20 +952,24 @@ async def roster(ctx, *, team_name: str):
                 break
                 
     if active_roster:
-        profile_display = source_profile.split('::')[-1]
+        prof_settings = guild_entry.get("profile_settings", {}).get(source_profile, {})
+        include_alts = bool(prof_settings.get("include_alts", False))
+        is_forever = is_forever_profile_key(source_profile)
+        profile_display = extract_team_display_name(source_profile)
         embed = discord.Embed(
             title=L(ctx, "roster_title"),
             description=L(ctx, "roster_desc").format(profile=profile_display),
             color=discord.Color.green()
         )
         
-        # Group alts by main character
+        # Group alts by main character (only attach alts when include_alts is enabled)
         mains = {}
         for name, data in active_roster.items():
             if data.get("isAlt", False):
-                main_name = data.get("mainName", "")
-                if main_name:
-                    mains.setdefault(main_name, []).append(name)
+                if include_alts:
+                    main_name = data.get("mainName", "")
+                    if main_name:
+                        mains.setdefault(main_name, []).append(name)
             else:
                 mains.setdefault(name, [])
         
@@ -908,11 +978,11 @@ async def roster(ctx, *, team_name: str):
         chunk_index = 1
         
         for main, alts in sorted(mains.items()):
-            clean_main = main.split("-")[0]
+            clean_main = format_discord_player_name(main, is_forever=is_forever)
             main_class = active_roster.get(main, {}).get("class", "Unknown")
             
             if alts:
-                clean_alts = ", ".join([a.split("-")[0] for a in alts])
+                clean_alts = ", ".join([format_discord_player_name(a, is_forever=is_forever) for a in alts])
                 line = f"• **{clean_main}** ({main_class}) — *Alts: {clean_alts}*\n"
             else:
                 line = f"• **{clean_main}** ({main_class})\n"

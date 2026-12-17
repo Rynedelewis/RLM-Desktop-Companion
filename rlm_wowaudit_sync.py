@@ -4,29 +4,216 @@ import json
 import re
 import time
 import pathlib
+import platform
 import requests
 
 import rlm_guild_providers
 from rlm_guild_providers import PROVIDER_CLASSES, build_lua_table
 
+WOW_FLAVOR_DIRS = {
+    "_retail_",
+    "_forever_",
+    "_classic_",
+    "_classic_era_",
+    "_classic_beta_",
+    "_beta_",
+    "_ptr_",
+}
+
+
+def is_forever_path(path_val):
+    if not path_val:
+        return False
+    try:
+        parts = [pt.lower() for pt in pathlib.Path(path_val).parts]
+        return "_forever_" in parts
+    except Exception:
+        return "_forever_" in str(path_val).lower()
+
+
+def is_forever_profile(profile_key, path_val=None):
+    if path_val and is_forever_path(path_val):
+        return True
+    if not profile_key:
+        return False
+    raw = str(profile_key).strip()
+    if " / " in raw:
+        raw = raw.split(" / ", 1)[1].strip()
+    if raw.lower().startswith("[forever]"):
+        return True
+    if raw.startswith("::"):
+        return True
+    if "::" in raw:
+        realm_part, prof_part = raw.split("::", 1)
+        if not realm_part.strip() or "--" in prof_part:
+            return True
+    elif "--" in raw:
+        return True
+    return False
+
+
+def format_profile_display_name(raw_profile_key, include_badge=True):
+    """Format raw RLM profile key into a clean UI display label with [Forever] / [Retail] badge."""
+    raw = str(raw_profile_key or "").strip()
+    if not raw:
+        return ""
+    key = raw.split(" / ", 1)[1].strip() if " / " in raw else raw
+    forever = is_forever_profile(key)
+    badge = "[Forever] " if forever else "[Retail] "
+
+    if "::" in key:
+        realm, prof = key.split("::", 1)
+    else:
+        realm, prof = "", key
+
+    if "--" in prof:
+        owner, team = prof.split("--", 1)
+        display = f"{owner.strip()} - {team.strip()}" if owner.strip() and team.strip() else (team.strip() or prof)
+    else:
+        parts = prof.rsplit("-", 1)
+        display = f"{parts[0]} - {parts[1]}" if len(parts) == 2 else prof
+        if not forever and realm.strip():
+            # Disambiguate when storage realm differs from owner's home realm in profile slug
+            owner_part = parts[0] if len(parts) == 2 else ""
+            owner_realm = owner_part.split("-", 1)[1] if "-" in owner_part else ""
+            if owner_realm.lower().replace(" ", "") != realm.strip().lower().replace(" ", ""):
+                display = f"{display} ({realm.strip()})"
+
+    return f"{badge}{display}" if include_badge else display
+
+
+def _resolve_wow_root(base_path):
+    """Locate the parent World of Warcraft installation directory containing _retail_ and/or _forever_."""
+    if not base_path:
+        return None
+    try:
+        p = pathlib.Path(base_path)
+    except Exception:
+        return None
+    for anc in [p] + list(p.parents):
+        try:
+            if anc.name.lower() in WOW_FLAVOR_DIRS:
+                return anc.parent
+            if anc.exists() and anc.is_dir():
+                if (anc / "_retail_").exists() or (anc / "_forever_").exists():
+                    return anc
+        except Exception:
+            continue
+    return None
+
+
+def _scan_root_for_sv_files(root_dir):
+    """Fast scan for SavedVariables/RaidLootMatrix.lua without walking gigabytes of WoW Data/ CASC archives."""
+    found = []
+    if not root_dir or not root_dir.exists():
+        return found
+    if root_dir.is_file() and root_dir.name == "RaidLootMatrix.lua":
+        return [root_dir]
+    if root_dir.name == "SavedVariables" and (root_dir / "RaidLootMatrix.lua").exists():
+        return [root_dir / "RaidLootMatrix.lua"]
+    if (root_dir / "SavedVariables" / "RaidLootMatrix.lua").exists():
+        return [root_dir / "SavedVariables" / "RaidLootMatrix.lua"]
+
+    # Fast structured check: <flavor>/WTF/Account/*/SavedVariables/RaidLootMatrix.lua or WTF/Account/*/SavedVariables/...
+    wtf_acct_dirs = []
+    if (root_dir / "WTF" / "Account").exists():
+        wtf_acct_dirs.append(root_dir / "WTF" / "Account")
+    elif root_dir.name.upper() == "WTF" and (root_dir / "Account").exists():
+        wtf_acct_dirs.append(root_dir / "Account")
+    elif root_dir.name.lower() == "account":
+        wtf_acct_dirs.append(root_dir)
+
+    for acct_dir in wtf_acct_dirs:
+        try:
+            for match in acct_dir.glob("*/SavedVariables/RaidLootMatrix.lua"):
+                if match.is_file():
+                    found.append(match)
+        except Exception:
+            pass
+
+    if found:
+        return found
+
+    # Fallback recursive search (skipping Data and Interface folders for speed)
+    try:
+        for match in root_dir.glob("**/SavedVariables/RaidLootMatrix.lua"):
+            if match.is_file():
+                found.append(match)
+    except Exception:
+        pass
+    return found
+
+
+def discover_sv_files(wow_path=None, include_forever=True, include_retail=True):
+    """
+    Auto-discover RaidLootMatrix.lua SavedVariables files across _retail_ and _forever_
+    from any configured wow_path (or default OS WoW installation folder).
+    """
+    search_roots = []
+    p = pathlib.Path(wow_path) if wow_path else None
+
+    if p and p.exists():
+        search_roots.append(p)
+        wow_root = _resolve_wow_root(p)
+        if wow_root and wow_root.exists():
+            if include_retail and (wow_root / "_retail_").exists():
+                search_roots.append(wow_root / "_retail_")
+            if include_forever and (wow_root / "_forever_").exists():
+                search_roots.append(wow_root / "_forever_")
+
+    if not search_roots:
+        system = platform.system()
+        default_root = None
+        if system == "Windows":
+            default_root = pathlib.Path(r"C:\Program Files (x86)\World of Warcraft")
+        elif system == "Darwin":
+            default_root = pathlib.Path.home() / "Library/Application Support/World of Warcraft"
+        if default_root and default_root.exists():
+            if include_retail and (default_root / "_retail_").exists():
+                search_roots.append(default_root / "_retail_")
+            if include_forever and (default_root / "_forever_").exists():
+                search_roots.append(default_root / "_forever_")
+            if not search_roots:
+                search_roots.append(default_root)
+
+    seen = set()
+    results = []
+    excluded_test_flavors = {"_ptr_", "_xptr_", "_beta_", "_classic_beta_"}
+    explicit_test_flavor = False
+    if p:
+        try:
+            explicit_test_flavor = any(pt.lower() in excluded_test_flavors for pt in p.parts)
+        except Exception:
+            explicit_test_flavor = False
+
+    for root in search_roots:
+        for sv_file in _scan_root_for_sv_files(root):
+            if not explicit_test_flavor:
+                try:
+                    sv_parts = {pt.lower() for pt in pathlib.Path(sv_file).parts}
+                    if sv_parts & excluded_test_flavors:
+                        continue
+                except Exception:
+                    pass
+            forever_file = is_forever_path(sv_file)
+            if forever_file and not include_forever:
+                continue
+            if (not forever_file) and not include_retail:
+                continue
+            try:
+                norm = os.path.normcase(str(sv_file.resolve()))
+            except Exception:
+                norm = os.path.normcase(str(sv_file))
+            if norm not in seen:
+                seen.add(norm)
+                results.append(sv_file)
+    return results
+
+
 def locate_sv_path(wow_path):
-    p = pathlib.Path(wow_path)
-    if (p / "SavedVariables" / "RaidLootMatrix.lua").exists():
-        return p / "SavedVariables"
-    if p.name == "SavedVariables" and (p / "RaidLootMatrix.lua").exists():
-        return p
-    
-    # Recursive search
-    candidates = list(p.glob("**/SavedVariables/RaidLootMatrix.lua"))
+    candidates = discover_sv_files(wow_path, include_forever=True, include_retail=True)
     if candidates:
         return candidates[0].parent
-        
-    if p.name == "WTF":
-        # Search under Account/
-        candidates = list(p.glob("**/SavedVariables/RaidLootMatrix.lua"))
-        if candidates:
-            return candidates[0].parent
-            
     return None
 
 def extract_lua_table(content, start_pos):
@@ -45,14 +232,17 @@ def extract_lua_table(content, start_pos):
     return content[start_brace:i]
 
 def get_rlm_profiles(wow_path):
-    p = pathlib.Path(wow_path)
-    candidates = list(p.glob("**/SavedVariables/RaidLootMatrix.lua"))
+    candidates = discover_sv_files(wow_path, include_forever=True, include_retail=True)
     all_keys = set()
     for lua_file in candidates:
         try:
             content = lua_file.read_text(encoding="utf-8", errors="replace")
-            profile_keys = re.findall(r'\["([^"]+::[^"]+)"\]\s*=\s*\{', content)
+            # Allow empty realm prefix before '::' for WoW: Forever profiles (e.g. "::Owner Name--Team Name")
+            profile_keys = re.findall(r'\["([^"]*::[^"]+)"\]\s*=\s*\{', content)
             for pkey in profile_keys:
+                prof_suffix = pkey.split("::", 1)[-1].strip()
+                if not prof_suffix or prof_suffix.lower() == "default":
+                    continue
                 start_idx = content.find(f'["{pkey}"]')
                 if start_idx == -1:
                     continue
@@ -79,7 +269,7 @@ def get_rlm_profiles(wow_path):
                     all_keys.add(pkey)
         except Exception:
             pass
-    return sorted(list(all_keys))
+    return sorted(list(all_keys), key=lambda k: (is_forever_profile(k), k.lower()))
 
 def parse_profile_roster(text, profile_key):
     start_idx = text.find(f'["{profile_key}"]')
@@ -254,21 +444,23 @@ def main():
         print("[INFO] No guild data sync targets mapped. Skipping sync.")
         return
         
-    p = pathlib.Path(wow_path)
-    candidates = list(p.glob("**/SavedVariables/RaidLootMatrix.lua"))
+    candidates = discover_sv_files(wow_path, include_forever=True, include_retail=True)
     if not candidates:
         print(f"[ERROR] Could not find any RaidLootMatrix.lua under path: {wow_path}")
         return
 
     file_contents = {}
-    profile_to_file = {}
+    profile_to_files = {}
     for lua_file in candidates:
         try:
             content = lua_file.read_text(encoding="utf-8", errors="replace")
             file_contents[lua_file] = content
-            keys = re.findall(r'\["([^"]+::[^"]+)"\]\s*=\s*\{', content)
+            keys = re.findall(r'\["([^"]*::[^"]+)"\]\s*=\s*\{', content)
             for k in keys:
-                profile_to_file[k] = lua_file
+                prof_suffix = k.split("::", 1)[-1].strip()
+                if not prof_suffix or prof_suffix.lower() == "default":
+                    continue
+                profile_to_files.setdefault(k, []).append(lua_file)
         except Exception as e:
             print(f"[WARNING] Failed to pre-scan {lua_file}: {e}")
 
@@ -283,18 +475,29 @@ def main():
         else:
             account_name, profile_key = None, rlm_profile_cfg
 
-        target_file = None
+        target_forever = is_forever_profile(profile_key)
+        target_files = []
         if account_name:
             for f in candidates:
-                if f.parent.parent.name == account_name:
-                    target_file = f
-                    break
-        if not target_file:
-            target_file = profile_to_file.get(profile_key) or candidates[0]
+                if f.parent.parent.name == account_name and (is_forever_path(f) == target_forever):
+                    target_files.append(f)
+            if not target_files:
+                for f in candidates:
+                    if f.parent.parent.name == account_name:
+                        target_files.append(f)
+                        break
 
-        if target_file not in file_to_targets:
-            file_to_targets[target_file] = []
-        file_to_targets[target_file].append((target, profile_key, rlm_profile_cfg))
+        if not target_files:
+            target_files = list(profile_to_files.get(profile_key, []))
+
+        if not target_files:
+            flavor_matches = [f for f in candidates if is_forever_path(f) == target_forever]
+            target_files = [flavor_matches[0]] if flavor_matches else [candidates[0]]
+
+        for target_file in target_files:
+            if target_file not in file_to_targets:
+                file_to_targets[target_file] = []
+            file_to_targets[target_file].append((target, profile_key, rlm_profile_cfg))
 
     for lua_file, targets_info in file_to_targets.items():
         print(f"\n>>> Syncing for file: {lua_file}")
@@ -315,11 +518,13 @@ def main():
             sync_calendar = target.get("sync_calendar", True)
             sync_wishlists = target.get("sync_wishlists", False)
             sync_alts = target.get("sync_alts", True)
+            is_forever = is_forever_profile(rlm_profile, lua_file)
             
             if not api_key or not rlm_profile:
                 continue
                 
-            print(f"Processing mapping [{provider_type.upper()}]: {team_name} -> {rlm_profile}")
+            flavor_tag = "WoW: Forever" if is_forever else "Retail"
+            print(f"Processing mapping [{provider_type.upper()} | {flavor_tag}]: {team_name} -> {rlm_profile}")
             print(f"  Sync Scope: Roster={sync_roster}, Calendar={sync_calendar}, Alts={sync_alts}")
             
             provider_cls = PROVIDER_CLASSES.get(provider_type, rlm_guild_providers.WoWAuditProvider)
@@ -331,7 +536,8 @@ def main():
                 sync_roster=sync_roster,
                 sync_calendar=sync_calendar,
                 sync_wishlists=sync_wishlists,
-                sync_alts=sync_alts
+                sync_alts=sync_alts,
+                is_forever=is_forever
             )
             
             if fetched.get("auth_error"):
@@ -364,7 +570,7 @@ def main():
                     if full_name.lower() not in local_roster_set:
                         additions.append({
                             "name": data["name"],
-                            "realm": data["realm"],
+                            "realm": "" if is_forever else data["realm"],
                             "class": data["class"],
                             "role": data["role"],
                             "isAlt": data.get("isAlt", False),
@@ -374,11 +580,17 @@ def main():
                 remote_active_set = {name.lower() for name in remote_active.keys()}
                 for full_name in local_roster:
                     if full_name.lower() not in remote_active_set:
-                        parts = full_name.split("-")
-                        reductions.append({
-                            "name": parts[0],
-                            "realm": parts[1] if len(parts) > 1 else ""
-                        })
+                        if is_forever:
+                            reductions.append({
+                                "name": full_name,
+                                "realm": ""
+                            })
+                        else:
+                            parts = full_name.split("-", 1)
+                            reductions.append({
+                                "name": parts[0],
+                                "realm": parts[1] if len(parts) > 1 else ""
+                            })
                 print(f"  Roster Diff: +{len(additions)} additions, -{len(reductions)} reductions")
             
             print(f"  Calendar Events Synced: {len(remote_events)}")
@@ -463,7 +675,7 @@ def main():
         try:
             retail_dir = None
             for parent in lua_file.parents:
-                if parent.name in ["_retail_", "_classic_", "_beta_", "_ptr_", "_classic_era_"] or parent.name.startswith("_"):
+                if parent.name in ["_retail_", "_forever_", "_classic_", "_beta_", "_ptr_", "_classic_era_", "_classic_beta_"] or parent.name.startswith("_"):
                     retail_dir = parent
                     break
             if not retail_dir:

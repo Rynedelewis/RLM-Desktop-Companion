@@ -195,12 +195,23 @@ def get_week_start(ts):
 # ─────────────────────────────────────────────────────────────────────────────
 # Lua SavedVariables parser
 # ─────────────────────────────────────────────────────────────────────────────
+def _is_forever_sv_path(path_val):
+    try:
+        return "_forever_" in [pt.lower() for pt in pathlib.Path(path_val).parts]
+    except Exception:
+        return "_forever_" in str(path_val).lower()
+
+
 def parse_sv(sv_path):
     """
-    Extract active roster and mplus config from RaidLootMatrix.lua.
+    Extract active Retail roster and mplus config from RaidLootMatrix.lua.
+    WoW: Forever directories and realmless '::Profile' blocks are explicitly skipped (Forever has no Mythic+).
     Returns: (roster: list of "Name-Realm", config: dict)
     Config is used for terminal EP preview only — EP is calculated in-game.
     """
+    if _is_forever_sv_path(sv_path):
+        return [], {}
+
     lua_file = None
     for candidate in ["RaidLootMatrixDB.lua", "RaidLootMatrix.lua"]:
         p = sv_path / candidate
@@ -215,13 +226,24 @@ def parse_sv(sv_path):
     with open(lua_file, encoding="utf-8", errors="replace") as f:
         text = f.read()
 
-    # ── Active roster (non-deleted entries with ep/gp) ────────────────────
+    # ── Active Retail roster (non-deleted entries with ep/gp inside Retail Realm::Profile blocks) ──
     roster = []
     entry_pattern = re.compile(
         r'\["([^"]+-[^"]+)"\]\s*=\s*\{([^{}]*?)\},',
         re.DOTALL
     )
-    for m in entry_pattern.finditer(text):
+    # Strip any realmless Forever profile blocks (["::..."]) if present so hyphenated Forever names never hit Raider.IO
+    retail_scan_text = text
+    try:
+        import rlm_wowaudit_sync
+        for fm in re.finditer(r'\["(::[^"]+)"\]\s*=\s*\{', retail_scan_text):
+            f_tbl = rlm_wowaudit_sync.extract_lua_table(retail_scan_text, fm.start())
+            if f_tbl:
+                retail_scan_text = retail_scan_text.replace(f_tbl, "{}")
+    except Exception:
+        pass
+
+    for m in entry_pattern.finditer(retail_scan_text):
         name, body = m.group(1), m.group(2)
         if '"deleted"' in body:
             continue
@@ -895,9 +917,21 @@ def main():
                         help="Run M+ import only without chaining Guild Data or Discord sync")
     args, _ = parser.parse_known_args()
 
-    if not REGION:
-        print("[ERROR] Raider.IO Region is not configured. Please open the RLM Desktop UI to select your region.")
-        sys.exit(1)
+    def _run_chained_guild_and_discord_sync():
+        if not getattr(args, "standalone", False) and not args.dry_run:
+            try:
+                print("\n--- Running Automated Guild Data Sync (Roster & Calendar Schedule) ---")
+                import rlm_wowaudit_sync
+                rlm_wowaudit_sync.main()
+            except Exception as e:
+                print(f"[WARNING] Guild Data Sync error: {e}")
+
+            try:
+                import rlm_discord_sync
+                if hasattr(rlm_discord_sync, "sync_if_configured"):
+                    rlm_discord_sync.sync_if_configured()
+            except Exception:
+                pass
 
     # Defer import if WoW is running and this is a scheduled background execution
     if not args.dry_run and os.environ.get("RAIDLOOTMATRIX_SCHEDULED") == "1":
@@ -907,57 +941,58 @@ def main():
                 time.sleep(30)
             print("[Scheduler] World of Warcraft exit detected. Resuming import...")
 
-    # Resolve WTF Account paths
+    # Resolve Retail-only WTF Account paths (WoW: Forever has no Mythic+ and is excluded)
     sv_paths = []
+    forever_sv_found = False
     if args.sv:
-        sv_paths = [pathlib.Path(args.sv)]
+        candidate_sv = pathlib.Path(args.sv)
+        if _is_forever_sv_path(candidate_sv):
+            print("ℹ️ Skipping Mythic+ Import: WoW: Forever does not have Mythic+.")
+            _run_chained_guild_and_discord_sync()
+            return
+        sv_paths = [candidate_sv]
     else:
         custom_path = config_data.get("wow_path")
-        if custom_path:
-            p = pathlib.Path(custom_path)
-            if p.exists():
-                if p.name == "SavedVariables" and (p / "RaidLootMatrix.lua").exists():
-                    sv_paths = [p]
-                elif (p / "SavedVariables" / "RaidLootMatrix.lua").exists():
-                    sv_paths = [p / "SavedVariables"]
-                else:
-                    try:
-                        for match in p.glob("**/SavedVariables/RaidLootMatrix.lua"):
-                            if match.is_file():
-                                sv_paths.append(match.parent)
-                    except Exception as e:
-                        print(f"[WARNING] Recursive search error: {e}")
-        
-        # Fallback to default WoW installations if nothing found yet
-        if not sv_paths:
-            system = platform.system()
-            default_dir = None
-            if system == "Windows":
-                # Check default retail path first, fallback to root WoW folder
-                default_dir = pathlib.Path(r"C:\Program Files (x86)\World of Warcraft")
-            elif system == "Darwin":
-                default_dir = pathlib.Path.home() / "Library/Application Support/World of Warcraft"
-            
-            if default_dir and default_dir.exists():
-                try:
-                    for match in default_dir.glob("**/SavedVariables/RaidLootMatrix.lua"):
+        try:
+            import rlm_wowaudit_sync
+            retail_files = rlm_wowaudit_sync.discover_sv_files(custom_path, include_forever=False, include_retail=True)
+            forever_files = rlm_wowaudit_sync.discover_sv_files(custom_path, include_forever=True, include_retail=False)
+            sv_paths = [f.parent for f in retail_files]
+            forever_sv_found = len(forever_files) > 0
+        except Exception:
+            if custom_path:
+                p = pathlib.Path(custom_path)
+                if p.exists():
+                    for match in p.glob("**/SavedVariables/RaidLootMatrix.lua"):
                         if match.is_file():
-                            sv_paths.append(match.parent)
-                except Exception:
-                    pass
+                            if _is_forever_sv_path(match):
+                                forever_sv_found = True
+                            else:
+                                sv_paths.append(match.parent)
 
-        # If we still can't find anything, raise a helpful error
         if not sv_paths:
+            if forever_sv_found:
+                print("ℹ️ WoW: Forever installation detected (no Retail Mythic+ accounts found) — skipping Raider.IO M+ import.")
+                _run_chained_guild_and_discord_sync()
+                return
             raise RuntimeError(
                 "Could not find any WoW Account directories containing RaidLootMatrix saved variables.\n"
                 "Please configure your WoW Directory or WTF Path in the RLM Desktop UI."
             )
 
-    print(f"Discovered {len(sv_paths)} account(s) to process:")
+    if not REGION:
+        if forever_sv_found:
+            print("ℹ️ Raider.IO Region not configured; skipping Retail M+ import and continuing with Forever sync.")
+            _run_chained_guild_and_discord_sync()
+            return
+        print("[ERROR] Raider.IO Region is not configured. Please open the RLM Desktop UI to select your region.")
+        sys.exit(1)
+
+    print(f"Discovered {len(sv_paths)} Retail account(s) to process for Mythic+:")
     for p in sv_paths:
         print(f"  - {p.parent.name} ({p})")
 
-    # 1. Parse rosters across all accounts to build unified fetch list
+    # 1. Parse rosters across all Retail accounts to build unified fetch list
     combined_roster = set()
     account_rosters = {} # sv_path -> roster
     account_configs = {} # sv_path -> config
@@ -972,7 +1007,8 @@ def main():
             print(f"[WARNING] Failed to parse SavedVariables at {path}: {e}")
 
     if not combined_roster:
-        print("No active players found in any rosters. Exiting.")
+        print("No active Retail players found for Mythic+ import. Skipping Raider.IO fetch.")
+        _run_chained_guild_and_discord_sync()
         return
 
     # 2. Fetch all recent runs once per player in the combined roster

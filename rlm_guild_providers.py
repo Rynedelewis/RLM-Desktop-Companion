@@ -17,6 +17,48 @@ import requests
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 RLMCompanion/1.3.6"
 
+
+def normalize_provider_character(char_obj, is_forever=False, fallback_name=""):
+    """
+    Normalize character name/realm across Retail ("Name-Realm") and WoW: Forever ("FirstName LastName", realmless).
+    Returns: (clean_name, clean_realm, full_name)
+    """
+    c_dict = char_obj if isinstance(char_obj, dict) else {}
+    raw_name = str(c_dict.get("name") or fallback_name or "").strip()
+    surname = str(
+        c_dict.get("surname")
+        or c_dict.get("lastName")
+        or c_dict.get("last_name")
+        or c_dict.get("secondaryName")
+        or ""
+    ).strip()
+    raw_realm = str(c_dict.get("realm") or "").strip()
+
+    if surname and raw_name and not raw_name.lower().endswith(surname.lower()):
+        raw_name = f"{raw_name} {surname}".strip()
+
+    if is_forever:
+        # Strip trailing dummy realm suffix if attached (e.g. "Shelby Bearstang-Forever" -> "Shelby Bearstang")
+        if "-" in raw_name and " " in raw_name:
+            base_part, suffix_part = raw_name.rsplit("-", 1)
+            if " " in base_part and (
+                not raw_realm
+                or suffix_part.strip().lower() == raw_realm.lower().replace(" ", "")
+                or suffix_part.strip().lower() in ("forever", "wowforever", "camelot", "us", "eu")
+            ):
+                raw_name = base_part.strip()
+        clean_name = " ".join(raw_name.split())
+        return clean_name, "", clean_name
+
+    if "-" in raw_name and not raw_realm:
+        parts = raw_name.split("-", 1)
+        c_name, c_realm = parts[0].strip(), parts[1].strip()
+    else:
+        c_name, c_realm = raw_name, raw_realm
+
+    full_name = f"{c_name}-{c_realm.replace(' ', '')}" if c_realm else c_name
+    return c_name, c_realm, full_name
+
 def format_lua_string(val):
     if val is None:
         return "nil"
@@ -87,7 +129,7 @@ class WoWAuditProvider:
             return False, None, f"Connection error: {e}"
 
     @staticmethod
-    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False, sync_alts=True):
+    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False, sync_alts=True, is_forever=False):
         headers = {
             "Authorization": f"Bearer {api_key}",
             "User-Agent": DEFAULT_USER_AGENT,
@@ -111,8 +153,7 @@ class WoWAuditProvider:
                     wa_roster = r.json()
                     for c in wa_roster:
                         if c.get("status") == "tracking":
-                            c_name = c.get("name")
-                            c_realm = c.get("realm", "")
+                            c_name, c_realm, full_name = normalize_provider_character(c, is_forever=is_forever)
                             c_class = c.get("class", "").upper().replace(" ", "")
                             c_role = c.get("role", "").upper()
                             if c_role in ["MELEE", "RANGED"]:
@@ -124,15 +165,16 @@ class WoWAuditProvider:
                             if is_alt and not sync_alts:
                                 continue
 
-                            result["roster"].append({
-                                "name": c_name,
-                                "realm": c_realm,
-                                "class": c_class,
-                                "role": c_role,
-                                "fullName": f"{c_name}-{c_realm.replace(' ', '')}" if c_realm else c_name,
-                                "isAlt": is_alt,
-                                "mainName": None
-                            })
+                            if c_name:
+                                result["roster"].append({
+                                    "name": c_name,
+                                    "realm": c_realm,
+                                    "class": c_class,
+                                    "role": c_role,
+                                    "fullName": full_name,
+                                    "isAlt": is_alt,
+                                    "mainName": None
+                                })
             except Exception as e:
                 print(f"  [ERROR] WoW Audit roster fetch failed: {e}")
 
@@ -143,9 +185,7 @@ class WoWAuditProvider:
                 if r.status_code == 200:
                     wishlist_data = r.json()
                     for c in wishlist_data.get("characters", []):
-                        c_name = c.get("name")
-                        c_realm = c.get("realm", "")
-                        full_name = f"{c_name}-{c_realm.replace(' ', '')}" if c_realm else c_name
+                        _, _, full_name = normalize_provider_character(c, is_forever=is_forever)
                         char_wishlist = []
                         for inst in c.get("instances", []):
                             inst_name = inst.get("name")
@@ -211,9 +251,10 @@ class WoWAuditProvider:
                                         status = "Tentative"
                                     else:
                                         status = "Invited"
+                                s_name, s_realm, _ = normalize_provider_character(char, is_forever=is_forever)
                                 signups.append({
-                                    "name": char.get("name"),
-                                    "realm": char.get("realm"),
+                                    "name": s_name,
+                                    "realm": s_realm,
                                     "class": char.get("class", "").upper().replace(" ", ""),
                                     "role": char.get("role", "").upper().replace("MELEE", "DAMAGER").replace("RANGED", "DAMAGER"),
                                     "status": status,
@@ -279,7 +320,7 @@ class WoWUtilsProvider:
             return False, None, f"Connection error: {e}"
 
     @staticmethod
-    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False, sync_alts=True):
+    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False, sync_alts=True, is_forever=False):
         headers = WoWUtilsProvider.get_headers(api_key)
         base_url = "https://api.wowutils.com/v1"
         result = {
@@ -333,20 +374,17 @@ class WoWUtilsProvider:
 
                     main_full_name = None
                     if main_char_obj:
-                        m_realm = main_char_obj.get("realm", "").replace(" ", "")
-                        main_full_name = f"{main_char_obj.get('name')}-{m_realm}" if m_realm else main_char_obj.get('name')
+                        _, _, main_full_name = normalize_provider_character(main_char_obj, is_forever=is_forever)
 
                     if sync_roster:
                         for c in chars:
                             if isinstance(c, dict):
-                                c_name = c.get("name")
-                                c_realm = c.get("realm", "")
+                                c_name, c_realm, fullName = normalize_provider_character(c, is_forever=is_forever)
                                 c_class = c.get("class", "").upper().replace(" ", "")
                                 c_role = (c.get("role") or m.get("mainRole") or "").upper()
                                 if c_role in ["MELEE", "RANGED"]:
                                     c_role = "DAMAGER"
                                 
-                                fullName = f"{c_name}-{c_realm.replace(' ', '')}" if c_realm else c_name
                                 is_alt = (c.get("status") == "alt") or (main_full_name and fullName != main_full_name)
                                 
                                 if is_alt and not sync_alts:
@@ -395,15 +433,11 @@ class WoWUtilsProvider:
                                 disp = str(s.get("displayName") or "").strip()
                                 c_obj = member_map.get(mid)
                                 
-                                raw_name = c_obj.get("name") if c_obj else disp
-                                raw_realm = c_obj.get("realm", "") if c_obj else ""
-
-                                # If raw_name contains trailing '-Realm' (e.g. 'Dom-Dentarg'), split cleanly
-                                if "-" in raw_name and not raw_realm:
-                                    parts = raw_name.split("-", 1)
-                                    c_name, c_realm = parts[0].strip(), parts[1].strip()
-                                else:
-                                    c_name, c_realm = raw_name.strip(), raw_realm.strip()
+                                c_name, c_realm, full_signup_key = normalize_provider_character(
+                                    c_obj if c_obj else {"name": disp},
+                                    is_forever=is_forever,
+                                    fallback_name=disp
+                                )
 
                                 c_class = (c_obj.get("class") if c_obj else "").upper().replace(" ", "")
                                 c_role = (s.get("role") or (c_obj.get("role") if c_obj else "") or "").upper().replace("MELEE", "DAMAGER").replace("RANGED", "DAMAGER")
@@ -422,7 +456,7 @@ class WoWUtilsProvider:
                                 else:
                                     status = "Invited"
 
-                                char_key = c_name.lower()
+                                char_key = (full_signup_key or c_name).lower()
                                 
                                 # Deduplication logic: prefer active/responded statuses over 'Invited'
                                 new_entry = {
@@ -481,7 +515,7 @@ class GuildsOfWoWProvider:
             return False, None, f"Connection error: {e}"
 
     @staticmethod
-    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False):
+    def fetch_data(api_key, group_id=None, sync_roster=True, sync_calendar=True, sync_wishlists=False, sync_alts=True, is_forever=False):
         headers = {
             "Authorization": f"Bearer {api_key}",
             "User-Agent": DEFAULT_USER_AGENT,
@@ -499,18 +533,22 @@ class GuildsOfWoWProvider:
                 if r.status_code == 200:
                     members = r.json()
                     for m in members:
-                        c_name = m.get("name")
-                        c_realm = m.get("realm", "")
-                        is_alt = (m.get("is_alt") or m.get("rank") == "Alt")
+                        c_name, c_realm, full_name = normalize_provider_character(m, is_forever=is_forever)
+                        is_alt = bool(m.get("is_alt") or m.get("rank") == "Alt")
+                        if is_alt and not sync_alts:
+                            continue
                         if c_name:
+                            main_name = m.get("main_name") if is_alt else None
+                            if is_forever and main_name:
+                                _, _, main_name = normalize_provider_character({"name": main_name}, is_forever=True)
                             result["roster"].append({
                                 "name": c_name,
                                 "realm": c_realm,
                                 "class": m.get("class", "").upper(),
                                 "role": m.get("role", "").upper(),
-                                "fullName": f"{c_name}-{c_realm}" if c_realm else c_name,
+                                "fullName": full_name,
                                 "isAlt": is_alt,
-                                "mainName": m.get("main_name") if is_alt else None
+                                "mainName": main_name
                             })
         except Exception as e:
             print(f"  [INFO] Guilds of WoW roster sync: {e}")
@@ -522,3 +560,13 @@ PROVIDER_CLASSES = {
     "wowutils": WoWUtilsProvider,
     "guildsofwow": GuildsOfWoWProvider
 }
+
+
+def test_wowutils_connection(api_key, group_id=None):
+    ok, name, msg = WoWUtilsProvider.test_connection(api_key, group_id)
+    return {"success": ok, "guild_name": name, "team_name": name, "error": msg}
+
+
+def test_wowaudit_connection(api_key, group_id=None):
+    ok, name, msg = WoWAuditProvider.test_connection(api_key, group_id)
+    return {"success": ok, "guild_name": name, "team_name": name, "error": msg}
